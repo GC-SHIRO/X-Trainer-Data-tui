@@ -6,7 +6,7 @@ from dobot_control.utils import scan_port
 
 
 def get_config(which_hand, which_hand_config):
-    gripper_ids = {"HAND_LEFT": [8], "HAND_RIGHT": [18]}
+    gripper_ids = {"HAND_LEFT": [8]}
     driver =DynamixelDriver(ids=which_hand_config.joint_ids+gripper_ids[which_hand],
                             append_id=which_hand_config.append_id,
                             port=which_hand_config.port, baudrate=hands_dict[which_hand].baud_rate)

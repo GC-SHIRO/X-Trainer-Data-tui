@@ -1,5 +1,5 @@
-"""Workspace / speed / joint checks applied to every teleop command (moved from run_control.py)."""
-from typing import Dict, List, Tuple
+"""Workspace / speed / joint checks applied to every teleop command of the (left) follower arm."""
+from typing import Dict, List
 
 import numpy as np
 
@@ -45,17 +45,14 @@ def forward_kinematics(q0, q1, q2, q3, q4, q5, y, r_type):
 
 
 def calculate_vel_pos(action, last_action, total_time, r_type):
-    claw_left = claw_width(action[6])
-    claw_right = claw_width(action[13])
+    """Both finger tips of the (left) gripper: positions (m) and velocities (m/s)."""
+    claw = claw_width(action[6])
     positions, vel = {}, {}
-    for side in ("left", "right"):
-        for paw in ("left", "right"):
-            claw = (claw_left if side == "left" else claw_right) * (1 if paw == "left" else -1)
-            joints = slice(0, 6) if side == "left" else slice(7, 13)
-            current_fk = forward_kinematics(*action[joints], claw, r_type)
-            last_fk = forward_kinematics(*last_action[joints], claw, r_type)
-            positions[f"{side}_{paw}"] = current_fk
-            vel[f"{side}_{paw}"] = (current_fk - last_fk) / total_time
+    for paw, sign in (("left", 1), ("right", -1)):
+        current_fk = forward_kinematics(*action[:6], claw * sign, r_type)
+        last_fk = forward_kinematics(*last_action[:6], claw * sign, r_type)
+        positions[paw] = current_fk
+        vel[paw] = (current_fk - last_fk) / total_time
     return positions, vel
 
 
@@ -63,42 +60,31 @@ def _in_zone(p, x_range, y_range, z_min):
     return x_range[0] <= p[0] <= x_range[1] and y_range[0] <= p[1] <= y_range[1] and p[2] > z_min
 
 
-def check_pose_protection(positions: Dict, vel: Dict, servo_on: Tuple[bool, bool],
-                          cfg: SafetySettings) -> List[str]:
+def check_pose_protection(positions: Dict, vel: Dict, cfg: SafetySettings) -> List[str]:
     """Return a list of warnings; empty means safe."""
     warnings = []
-    positions_mm = {k: v * 1000 for k, v in positions.items()}
-    for i, side in enumerate(("left", "right")):
-        side_zh = "左" if side == "left" else "右"
-        if not servo_on[i]:
-            continue
-        vz = [vel[f"{side}_left"][2], vel[f"{side}_right"][2]]
-        if min(vz) < -cfg.max_z_down_speed:
-            warnings.append(f"{side_zh}臂末端下降过快（{min(vz):.2f} m/s）")
-        x_range = cfg.x_range_left if side == "left" else cfg.x_range_right
-        z_min = cfg.z_min_left if side == "left" else cfg.z_min_right
-        for paw in ("left", "right"):
-            if not _in_zone(positions_mm[f"{side}_{paw}"], x_range, cfg.y_range, z_min):
-                warnings.append(f"{side_zh}臂超出安全工作空间"
-                                f"（夹爪尖 {np.round(positions_mm[f'{side}_{paw}'], 1)} mm）")
-                break
+    vz = min(vel["left"][2], vel["right"][2])
+    if vz < -cfg.max_z_down_speed:
+        warnings.append(f"末端下降过快（{vz:.2f} m/s）")
+    for paw in ("left", "right"):
+        p_mm = positions[paw] * 1000
+        if not _in_zone(p_mm, cfg.x_range, cfg.y_range, cfg.z_min):
+            warnings.append(f"超出安全工作空间（夹爪尖 {np.round(p_mm, 1)} mm）")
+            break
     return warnings
 
 
 def check_joint_safety(action) -> List[str]:
-    warnings = []
     if not action[2] < 0:
-        warnings.append(f"左臂 J3 超出安全范围（{action[2]:.3f} rad，须 < 0）")
-    if not action[9] > 0:
-        warnings.append(f"右臂 J3 超出安全范围（{action[9]:.3f} rad，须 > 0）")
-    return warnings
+        return [f"J3 超出安全范围（{action[2]:.3f} rad，须 < 0）"]
+    return []
 
 
-def check_command(action, last_action, dt, robot_type, servo_on, cfg: SafetySettings) -> List[str]:
+def check_command(action, last_action, dt, robot_type, cfg: SafetySettings) -> List[str]:
     if not cfg.enabled:
         return []
     positions, vel = calculate_vel_pos(action, last_action, dt, robot_type)
-    warnings = check_pose_protection(positions, vel, servo_on, cfg)
+    warnings = check_pose_protection(positions, vel, cfg)
     if cfg.check_j3:
         warnings += check_joint_safety(action)
     return warnings

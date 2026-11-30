@@ -1,4 +1,4 @@
-"""The original three-camera OpenCV window (top | left | right, 640x480 each, window "0").
+"""The camera OpenCV window: every stream side by side (top | left | gel1 ...), 640x480 tiles, window "0".
 
 run_control.py draws it in its own main thread. The TUI owns the main thread, so there the
 window is driven by one long-lived preview thread: every HighGUI call (imshow / waitKey /
@@ -17,7 +17,7 @@ import numpy as np
 WINDOW = "0"           # same window name as the original scripts
 W, H = 640, 480
 
-Source = Callable[[], List[np.ndarray]]       # returns BGR frames: top, left, right
+Source = Callable[[], List[np.ndarray]]       # returns BGR frames: top, left, gel1, ...
 OnClose = Callable[[Optional[str]], None]     # called with an error message or None
 
 
@@ -28,10 +28,11 @@ def display_available() -> bool:
 
 
 def compose(frames: List[np.ndarray], canvas: Optional[np.ndarray] = None) -> np.ndarray:
-    """Place up to three BGR frames side by side, as run_control.py does."""
-    if canvas is None:
-        canvas = np.zeros((H, W * 3, 3), dtype=np.uint8)
-    for i, img in enumerate(frames[:3]):
+    """Place the BGR frames side by side, each scaled to a 640x480 tile."""
+    n = max(1, len(frames))
+    if canvas is None or canvas.shape[1] != W * n:
+        canvas = np.zeros((H, W * n, 3), dtype=np.uint8)
+    for i, img in enumerate(frames):
         if img is None:
             continue
         if img.shape[:2] != (H, W):
@@ -69,7 +70,7 @@ class PreviewWindow:
             self._source, self._on_close = None, None
 
     def _run(self) -> None:
-        canvas = np.zeros((H, W * 3, 3), dtype=np.uint8)
+        canvas = None
         shown = False
         while True:
             with self._lock:
@@ -86,7 +87,7 @@ class PreviewWindow:
                 continue
             error, closed = None, False
             try:
-                compose(src(), canvas)
+                canvas = compose(src(), canvas)
                 cv2.imshow(self._title, canvas)
                 shown = True
                 self.frames_shown += 1

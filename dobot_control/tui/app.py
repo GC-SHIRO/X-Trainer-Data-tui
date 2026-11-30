@@ -1,4 +1,7 @@
-"""Collection dashboard (P1): status of both hands, recording, rates and the event log.
+"""Collection dashboard (P1): master-hand status, recording, rates and the event log.
+
+Single-arm GelSight build: one master hand (left) and one follower; the rates panel lists
+every camera / GelSight stream of the session.
 
 The TUI is a thin layer over CollectorSession: it polls snapshot() at 10 Hz and drains
 session events through a thread-safe queue, so nothing in the control loop waits on the UI.
@@ -34,7 +37,7 @@ PHASE_STYLE = {
     "stopped": ("已停止", "bold white on grey30"),
     "error": ("出错", "bold white on red"),
 }
-NODE_READY_TIMEOUT_S = 60   # connecting both arms + enabling them takes a while
+NODE_READY_TIMEOUT_S = 60   # connecting the arm + enabling it takes a while
 LIGHT_ZH = {"dark": "灭", "red": "红", "yellow": "黄", "green": "绿"}
 LEVEL_ZH = {"info": "信息", "warn": "警告", "error": "错误"}
 LIGHT_STYLE = {"dark": "grey50", "red": "bold red", "yellow": "bold yellow", "green": "bold green"}
@@ -54,7 +57,7 @@ class Panel(Static):
 
 
 class CollectorApp(App):
-    TITLE = "Dobot X-Trainer"
+    TITLE = "Dobot X-Trainer 单臂 + GelSight"
     SUB_TITLE = "数据采集"
 
     CSS = """
@@ -64,6 +67,7 @@ class CollectorApp(App):
     Panel { border: round $accent; padding: 0 1; height: auto; }
     #status { width: 1fr; }
     .hand { width: 1fr; }
+    #hands { height: auto; }
     #recording { width: 1fr; }
     #rates { width: 1fr; }
     #log { border: round $accent; height: 1fr; }
@@ -82,11 +86,9 @@ class CollectorApp(App):
         Binding("q", "quit_app", "退出"),
     ]
     FAKE_BINDINGS = [
-        ("1", "fake_press(0, 0, 0.1)", "左A短"),
-        ("2", "fake_press(0, 0, 1.3)", "左A长"),
-        ("3", "fake_press(1, 0, 0.1)", "右A短"),
-        ("4", "fake_press(1, 0, 1.3)", "右A长"),
-        ("5", "fake_press(0, 1, 0.1)", "B"),
+        ("1", "fake_press(0, 0.1)", "A短"),
+        ("2", "fake_press(0, 1.3)", "A长"),
+        ("3", "fake_press(1, 0.1)", "B"),
     ]
 
     def __init__(self, settings: Settings, backend: str = "real", auto_connect: bool = False):
@@ -129,11 +131,9 @@ class CollectorApp(App):
         with Vertical(id="top"):
             yield Panel("会话", id="status")
             with Horizontal(id="hands"):
-                yield Panel("左主臂", id="hand-left", classes="hand")
-                yield Panel("右主臂", id="hand-right", classes="hand")
-            with Horizontal():
+                yield Panel("主臂（左）", id="hand", classes="hand")
                 yield Panel("录制", id="recording")
-                yield Panel("频率", id="rates")
+            yield Panel("频率", id="rates")
         log = RichLog(id="log", wrap=True, markup=False, max_lines=2000)
         log.border_title = "事件"
         yield log
@@ -191,15 +191,12 @@ class CollectorApp(App):
                 status.append("   按 r 重启全部服务", style="bold yellow")
         self.query_one("#status", Panel).update(status)
 
-        for i, side in enumerate(("left", "right")):
-            t = Text()
-            unlocked = bool(s and s.unlocked[i])
-            servo = bool(s and s.servo[i])
-            t.append("锁定 ")
-            t.append_text(_flag(unlocked, "已解锁", "已锁定", "bold black on yellow"))
-            t.append("\n同步 ")
-            t.append_text(_flag(servo, "同步中", "未同步", "bold black on green"))
-            self.query_one(f"#hand-{side}", Panel).update(t)
+        t = Text()
+        t.append("锁定 ")
+        t.append_text(_flag(bool(s and s.unlocked), "已解锁", "已锁定", "bold black on yellow"))
+        t.append("\n同步 ")
+        t.append_text(_flag(bool(s and s.servo), "同步中", "未同步", "bold black on green"))
+        self.query_one("#hand", Panel).update(t)
 
         t = Text()
         recording = bool(s and s.recording)
@@ -214,14 +211,24 @@ class CollectorApp(App):
         t = Text()
         hz = s.loop_hz if s else 0.0
         t.append(f"控制循环：{hz:6.1f} Hz\n")
-        fps = s.camera_fps if s else (0.0, 0.0, 0.0)
+        names = s.camera_names if s and s.camera_names else self._planned_streams()
+        fps = s.camera_fps if s and s.camera_fps else (0.0,) * len(names)
         t.append("相机：    ")
-        for name, f in zip(("top", "left", "right"), fps):
+        for name, f in zip(names, fps):
+            ok = 20 if not name.startswith("gel") else 15   # GelSight Mini runs at ~25 fps
             t.append(f"{name} ")
-            t.append(f"{f:.0f}", style="green" if f > 20 else ("yellow" if f > 0 else "grey50"))
+            t.append(f"{f:.0f}", style="green" if f > ok else ("yellow" if f > 0 else "grey50"))
             t.append("  ")
         t.append("fps")
+        if not any(n.startswith("gel") for n in names):
+            t.append("   GelSight 未启用", style="grey50")
         self.query_one("#rates", Panel).update(t)
+
+    def _planned_streams(self):
+        from dobot_control.collector import REALSENSE_STREAMS
+        gel = self.settings.gelsight
+        slots = tuple(gel.devices()) or (("gel1",) if gel.enabled and self.backend == "fake" else ())
+        return tuple(n for n, _ in REALSENSE_STREAMS) + slots
 
     # ------------------------------------------------------------------ actions
     def action_connect(self) -> None:
@@ -451,7 +458,7 @@ class CollectorApp(App):
 
     def action_calibrate(self) -> None:
         if self._session_active():
-            self.notify("请先停止会话（s）：标定需要占用主臂和相机",
+            self.notify("请先停止会话（s）：标定需要占用主臂、相机和 GelSight",
                         severity="warning")
             return
         hooks = None
@@ -478,6 +485,6 @@ class CollectorApp(App):
             self.node.stop()   # only the server this TUI started
         self.exit()
 
-    def action_fake_press(self, hand: int, key: int, duration: float) -> None:
-        if self.session and self.session.fake_hands:
-            self.session.fake_hands[hand].press(key, duration)
+    def action_fake_press(self, key: int, duration: float) -> None:
+        if self.session and self.session.fake_hand:
+            self.session.fake_hand.press(key, duration)

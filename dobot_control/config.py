@@ -1,8 +1,15 @@
-"""Loading of dobot_settings.ini (serial ports, master-hand calibration, cameras, grippers)."""
+"""Loading of dobot_settings.ini (serial ports, master-hand calibration, cameras, grippers).
+
+Single-arm build: only the left master hand ([HAND_LEFT]), the left gripper ([GRIPPER_LEFT])
+and the top / left RealSense cameras ([CAMERA]) are used."""
 import configparser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+CAMERA_KEYS = ("top", "left")
+HAND_SECTIONS = ("HAND_LEFT",)
+GRIPPER_SECTIONS = ("GRIPPER_LEFT",)
 
 from dobot_control.agents.dobot_agent import DobotRobotConfig
 
@@ -30,13 +37,13 @@ def save_ini(ini_file: configparser.ConfigParser) -> None:
 
 def load_ini_data_camera() -> Dict[str, str]:
     ini_file = load_ini()
-    return {cam: ini_file.get("CAMERA", cam) for cam in ("top", "left", "right")}
+    return {cam: ini_file.get("CAMERA", cam) for cam in CAMERA_KEYS}
 
 
 def load_ini_data_hands() -> Tuple[configparser.ConfigParser, Dict[str, DobotRobotConfig]]:
     ini_file = load_ini()
     hands_dict = {}
-    for hand in ("HAND_LEFT", "HAND_RIGHT"):
+    for hand in HAND_SECTIONS:
         hands_dict[hand] = DobotRobotConfig(
             joint_ids=[int(i) for i in ini_file.get(hand, "joint_ids").split(",")],
             append_id=int(ini_file.get(hand, "append_id")),
@@ -53,7 +60,7 @@ def load_ini_data_hands() -> Tuple[configparser.ConfigParser, Dict[str, DobotRob
 def load_ini_data_gripper() -> Tuple[configparser.ConfigParser, Dict[str, GripperConfig]]:
     ini_file = load_ini()
     gripper_dict = {}
-    for gripper in ("GRIPPER_LEFT", "GRIPPER_RIGHT"):
+    for gripper in GRIPPER_SECTIONS:
         gripper_dict[gripper] = GripperConfig(
             id_name=int(ini_file.get(gripper, "id")),
             pos=[int(i) for i in ini_file.get(gripper, "pos").split(",")],

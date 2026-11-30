@@ -124,25 +124,14 @@ class ZMQClientRobot(Robot):
         result = pickle.loads(self._socket.recv())
         return result
 
-    def command_joint_state(self, joint_state: np.ndarray, flag_in) -> None:
-        """Command the leader robot to the given state.
-
-        Args:
-            joint_state (T): The state to command the leader robot to.
-            flag_in
-        """
+    def command_joint_state(self, joint_state: np.ndarray) -> None:
+        """Command the follower arm to the given state (6 joints + gripper)."""
         request = {
             "method": "command_joint_state",
-            "args": {"joint_state": joint_state,
-                     "flag_in": flag_in},
+            "args": {"joint_state": joint_state},
         }
-        send_message = pickle.dumps(request)
-        start = time.time()
-        self._socket.send(send_message)
-        result = pickle.loads(self._socket.recv())
-        end = time.time()
-        t = end-start
-        return result
+        self._socket.send(pickle.dumps(request))
+        return pickle.loads(self._socket.recv())
 
     def get_observations(self) -> Dict[str, np.ndarray]:
         """Get the current observations of the leader robot.

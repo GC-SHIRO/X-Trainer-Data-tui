@@ -1,4 +1,4 @@
-"""Settings page (P2): edit [COLLECT] / [NETWORK] / [SAFETY] and write them to the ini.
+"""Settings page (P2): edit [COLLECT] / [NETWORK] / [SAFETY] / [GELSIGHT] and write them to the ini.
 
 The form is generated from the Settings dataclasses, so new fields show up automatically.
 Saved values apply to the next connect; a running session keeps the settings it started with.
@@ -17,7 +17,7 @@ from textual.widgets import Button, Input, Label, Select, Static, Switch, Tabbed
 from dobot_control.settings import (FIELD_HELP, FIELD_LABEL, ROBOT_TYPES, Settings, format_field, parse_field,
                                     validate)
 
-SECTIONS = (("collect", "采集"), ("network", "网络"), ("safety", "安全"))
+SECTIONS = (("collect", "采集"), ("network", "网络"), ("safety", "安全"), ("gelsight", "触觉"))
 
 
 class SettingsScreen(ModalScreen):

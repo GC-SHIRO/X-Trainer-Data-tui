@@ -10,7 +10,7 @@ if __name__ == "__main__":
     ini_file, hands_dict = load_ini_data_hands()
     port_list = scan_port()
     print(port_list)
-    assert len(port_list) >= 4, f"At least 4 ports should be detected, but only {len(port_list)} found, please check"
+    assert len(port_list) >= 2, f"At least 2 ports (master hand + gripper) should be detected, but only {len(port_list)} found, please check"
 
     # find hand port
     baud_rate_list = [2000000, 1000000]

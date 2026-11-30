@@ -1,6 +1,6 @@
-"""Follower-arm server: connects both Dobot arms and serves them over ZMQ.
+"""Follower-arm server: connects the (left) Dobot arm and serves it over ZMQ.
 
-Arm IPs and the ZMQ endpoint come from [NETWORK] in dobot_settings.ini;
+The arm IP and the ZMQ endpoint come from [NETWORK] in dobot_settings.ini;
 command-line flags override them for one run.
 """
 import os
@@ -15,7 +15,6 @@ from typing import Optional
 import tyro
 
 from dobot_control.robots.dobot import DobotRobot
-from dobot_control.robots.robot import BimanualRobot
 from dobot_control.robots.robot_node import ZMQServerRobot
 from dobot_control.settings import load_settings
 
@@ -36,11 +35,8 @@ def main(args: Args) -> None:
         from dobot_control.fake import FakeRobot
         robot = FakeRobot()
     else:
-        robot_l = DobotRobot(robot_ip=net.left_ip, robot_number=2, gripper_section="GRIPPER_LEFT",
-                             clear_error=args.clear_error)
-        robot_r = DobotRobot(robot_ip=net.right_ip, robot_number=2, gripper_section="GRIPPER_RIGHT",
-                             clear_error=args.clear_error)
-        robot = BimanualRobot(robot_l, robot_r)
+        robot = DobotRobot(robot_ip=net.left_ip, robot_number=1, gripper_section="GRIPPER_LEFT",
+                           clear_error=args.clear_error)
     server = ZMQServerRobot(robot, port=port, host=host)
     # "Starting robot server on" is the ready marker watched by dobot_control.nodes
     print(f"Starting robot server on {host}:{port}", flush=True)

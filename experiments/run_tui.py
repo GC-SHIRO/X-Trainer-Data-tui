@@ -1,7 +1,7 @@
 """Terminal UI for teleoperation + recording (start experiments/launch_nodes.py first).
 
     python experiments/run_tui.py                   # real hardware, press c to connect
-    python experiments/run_tui.py --fake            # simulated hardware (keys 1-5 press buttons)
+    python experiments/run_tui.py --fake            # simulated hardware (keys 1-3 press buttons)
     python experiments/run_tui.py --project-name Cup --connect
 """
 import os

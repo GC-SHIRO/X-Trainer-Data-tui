@@ -2,7 +2,8 @@
 as functions that the TUI (and later the GUI) can call.
 
 Every step that touches hardware takes an optional factory so a fake backend can be injected;
-the defaults open the real Dynamixel / Feetech / RealSense devices. Nothing is written to the
+the defaults open the real Dynamixel / Feetech / RealSense / GelSight devices. Single-arm build:
+only the left master hand, the left gripper, the top / left cameras and the GelSight slots. Nothing is written to the
 ini until the matching save_*() function is called, so the UI can show results first.
 """
 import threading
@@ -12,14 +13,12 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from dobot_control.config import (load_ini, load_ini_data_camera, load_ini_data_gripper,
-                                  load_ini_data_hands, save_ini)
+from dobot_control.config import (CAMERA_KEYS, GRIPPER_SECTIONS, HAND_SECTIONS, load_ini, load_ini_data_camera,
+                                  load_ini_data_gripper, load_ini_data_hands, save_ini)
 
-HAND_SECTIONS = ("HAND_LEFT", "HAND_RIGHT")
-GRIPPER_SECTIONS = ("GRIPPER_LEFT", "GRIPPER_RIGHT")
-CAMERA_KEYS = ("top", "left", "right")
+GEL_SLOTS = ("gel1", "gel2")
 HAND_BAUD_RATES = (2000000, 1000000)
-GRIPPER_IDS = {"HAND_LEFT": 8, "HAND_RIGHT": 18}   # Dynamixel id of the master-hand trigger
+GRIPPER_IDS = {"HAND_LEFT": 8}   # Dynamixel id of the master-hand trigger
 
 Log = Callable[[str, str], None]
 
@@ -55,7 +54,8 @@ class PortScanResult:
 
     @property
     def complete(self) -> bool:
-        return (len(self.hands) == 2 and len(self.grippers) == 2 and not self.leftover
+        return (len(self.hands) == len(HAND_SECTIONS) and len(self.grippers) == len(GRIPPER_SECTIONS)
+                and not self.leftover
                 and not self.errors)
 
 
@@ -85,8 +85,9 @@ def find_ports(log: Log = _nolog, list_ports: Callable[[], List[str]] = _scan_po
     ports = list(list_ports())
     res = PortScanResult(ports=list(ports))
     log("info", f"串口：{', '.join(ports) or '无'}")
-    if len(ports) < 4:
-        res.errors.append(f"应至少有 4 个串口（2 个主臂 + 2 个夹爪），只找到 {len(ports)} 个")
+    need = len(HAND_SECTIONS) + len(GRIPPER_SECTIONS)
+    if len(ports) < need:
+        res.errors.append(f"应至少有 {need} 个串口（主臂 + 夹爪），只找到 {len(ports)} 个")
 
     _, hands = load_ini_data_hands()
     remaining = list(ports)
@@ -185,7 +186,7 @@ def compute_offsets(section: str, cfg, pos_joint: Sequence[float]) -> HandOffset
 
 def read_offsets(log: Log = _nolog, open_driver=_open_offset_driver,
                  prepare_ports: Optional[Callable[[], object]] = _scan_ports) -> Dict[str, HandOffset]:
-    """Read both master hands (held in the start_joints pose) and compute new offsets."""
+    """Read the master hand (held in the start_joints pose) and compute new offsets."""
     if prepare_ports:
         prepare_ports()  # chmod the serial ports, as the original script did
     _, hands = load_ini_data_hands()
@@ -214,22 +215,21 @@ def save_offsets(results: Dict[str, HandOffset]) -> None:
 @dataclass
 class HandCheckState:
     running: bool = False
-    joints: Optional[np.ndarray] = None     # 14: left 6 + trigger, right 6 + trigger (calibrated)
-    keys: Optional[np.ndarray] = None       # 2x3 raw key states (1 = idle)
-    unlocked: Tuple[bool, bool] = (False, False)
+    joints: Optional[np.ndarray] = None     # 7: 6 joints + trigger (calibrated)
+    keys: Optional[np.ndarray] = None       # 3 raw key states (1 = idle)
+    unlocked: bool = False
     error: Optional[str] = None
 
 
 def _open_hands_agent():
-    from dobot_control.agents.agent import BimanualAgent
     from dobot_control.agents.dobot_agent import DobotAgent
     _, hands = load_ini_data_hands()
-    return BimanualAgent(DobotAgent("LEFT", hands["HAND_LEFT"]), DobotAgent("RIGHT", hands["HAND_RIGHT"]))
+    return DobotAgent("LEFT", hands["HAND_LEFT"])
 
 
 class HandCheck:
-    """scripts/3_just_buttonA.py: short-press A to lock/unlock a master hand (torque off =
-    free to move) and watch its calibrated joint angles, e.g. to adjust the handles."""
+    """scripts/3_just_buttonA.py: short-press A to lock/unlock the master hand (torque off =
+    free to move) and watch its calibrated joint angles, e.g. to adjust the handle."""
 
     def __init__(self, log: Log = _nolog, open_agent=_open_hands_agent, period_s: float = 0.035):
         self._log = log
@@ -259,11 +259,10 @@ class HandCheck:
         if self.buttons:
             self.buttons.stop()
         if self.agent is not None:
-            for i in range(2):  # leave both hands locked (torque on), like a fresh start
-                try:
-                    self.agent.set_torque(i, True)
-                except Exception:
-                    pass
+            try:
+                self.agent.set_torque(True)   # leave the hand locked (torque on), like a fresh start
+            except Exception:
+                pass
         with self._lock:
             self._state.running = False
 
@@ -272,7 +271,7 @@ class HandCheck:
             return HandCheckState(**self._state.__dict__)
 
     def _run(self) -> None:
-        last = np.zeros((2, 3), dtype=int)
+        last = np.zeros(3, dtype=int)
         with self._lock:
             self._state.running = True
         try:
@@ -280,15 +279,14 @@ class HandCheck:
                 tic = time.time()
                 joints = np.asarray(self.agent.act({}), dtype=float)
                 what = self.buttons.snapshot()
-                for i in range(2):
-                    if what[i, 0] != last[i, 0]:
-                        self.agent.set_torque(i, not what[i, 0])
+                if what[0] != last[0]:
+                    self.agent.set_torque(not what[0])
                 last = what
                 keys = np.asarray(self.agent.get_keys())
                 with self._lock:
                     self._state.joints = joints
                     self._state.keys = keys
-                    self._state.unlocked = (bool(what[0, 0]), bool(what[1, 0]))
+                    self._state.unlocked = bool(what[0])
                 time.sleep(max(0.0, self._period - (time.time() - tic)))
         except Exception as e:
             with self._lock:
@@ -303,7 +301,10 @@ class HandCheck:
 @dataclass
 class CameraCheck:
     found: List[str]
-    assigned: Dict[str, str]          # top/left/right -> serial from the ini
+    assigned: Dict[str, str]          # top/left -> serial from the ini
+    gel_found: List[object] = field(default_factory=list)       # GelSightDevice
+    gel_assigned: Dict[str, str] = field(default_factory=dict)  # gel1/gel2 -> device ("" = unused)
+    gel_error: Optional[str] = None
 
     @property
     def missing(self) -> Dict[str, str]:
@@ -319,35 +320,70 @@ def _realsense_ids() -> List[str]:
     return get_device_ids()
 
 
-def check_cameras(list_ids: Callable[[], List[str]] = _realsense_ids) -> CameraCheck:
-    """List connected RealSense serials and compare with [CAMERA] (resets the devices, ~2 s)."""
-    return CameraCheck(found=list(list_ids()), assigned=load_ini_data_camera())
+def _gelsight_devices() -> List[object]:
+    from dobot_control.cameras.gelsight_camera import list_gelsight_devices
+    return list_gelsight_devices()
 
 
-def save_cameras(assigned: Dict[str, str]) -> None:
+def gel_assigned() -> Dict[str, str]:
+    from dobot_control.settings import load_settings
+    g = load_settings().gelsight
+    return {"gel1": g.gel1, "gel2": g.gel2}
+
+
+def check_cameras(list_ids: Callable[[], List[str]] = _realsense_ids,
+                  list_gelsight: Callable[[], List[object]] = _gelsight_devices) -> CameraCheck:
+    """List connected RealSense serials (resets the devices, ~2 s) and GelSight Minis, and
+    compare with [CAMERA] / [GELSIGHT]."""
+    res = CameraCheck(found=list(list_ids()), assigned=load_ini_data_camera(), gel_assigned=gel_assigned())
+    try:
+        res.gel_found = list(list_gelsight())
+    except Exception as e:
+        res.gel_error = str(e) or type(e).__name__
+    return res
+
+
+def save_cameras(assigned: Dict[str, str], gel: Optional[Dict[str, str]] = None) -> None:
+    """Write [CAMERA] top/left and, if given, [GELSIGHT] gel1/gel2 ("" = slot unused)."""
     values = [assigned[k] for k in CAMERA_KEYS]
     if len(set(values)) != len(values):
-        raise ValueError("三个相机必须是不同的序列号")
+        raise ValueError("各相机必须是不同的序列号")
+    if gel is not None:
+        used = [v for v in gel.values() if v]
+        if len(set(used)) != len(used):
+            raise ValueError("两个 GelSight 槽位不能是同一个设备")
     ini = load_ini()
     for k in CAMERA_KEYS:
         ini.set("CAMERA", k, assigned[k])
+    if gel is not None:
+        if not ini.has_section("GELSIGHT"):
+            ini.add_section("GELSIGHT")
+        for k in GEL_SLOTS:
+            ini.set("GELSIGHT", k, gel.get(k, ""))
     save_ini(ini)
 
 
-CAMERA_FLIPS = {"top": True, "left": False, "right": True}   # as in collector / 5_camera_read
+CAMERA_FLIPS = {"top": True, "left": False}   # as in collector / 5_camera_read
 
 
-def _open_realsense(key: str, serial: str):
+def _open_camera(key: str, device: str):
+    if key in GEL_SLOTS:
+        from dobot_control.cameras.gelsight_camera import GelSightCamera
+        from dobot_control.settings import load_settings
+        g = load_settings().gelsight
+        return GelSightCamera(device, size=(g.width, g.height), border=g.border)
     from dobot_control.cameras.realsense_camera import RealSenseCamera
-    return RealSenseCamera(flip=CAMERA_FLIPS[key], device_id=serial)
+    return RealSenseCamera(flip=CAMERA_FLIPS[key], device_id=device)
 
 
-def open_cameras(assigned: Dict[str, str], open_camera=_open_realsense) -> List[object]:
-    """Open top/left/right for the preview window; closes what was opened if one fails."""
+def open_cameras(assigned: Dict[str, str], open_camera=_open_camera) -> List[object]:
+    """Open every assigned stream (top/left, then gel slots that have a device) for the
+    preview window; closes what was opened if one fails."""
     cams = []
     try:
-        for k in CAMERA_KEYS:
-            cams.append(open_camera(k, assigned[k]))
+        for k, device in assigned.items():
+            if device:
+                cams.append(open_camera(k, device))
     except Exception:
         close_cameras(cams)
         raise
@@ -365,13 +401,13 @@ def close_cameras(cams) -> None:
 
 
 def camera_frames(cams) -> List[np.ndarray]:
-    """One BGR frame per camera (read() returns RGB), like scripts/5_camera_read.py."""
+    """One BGR frame per camera / GelSight (read() returns RGB), like scripts/5_camera_read.py."""
     return [c.read()[0][:, :, ::-1] for c in cams]
 
 
 # --------------------------------------------------------------------------- follower home pose
 def move_followers_home(host: str, port: int, log: Log = _nolog, timeout_ms: int = 10000) -> None:
-    """Drive both follower arms to the home pose (same motion as at connect) through the robot
+    """Drive the follower arm to the home pose (same motion as at connect) through the robot
     server, e.g. as a visual reference before reading the master-hand offsets."""
     from dobot_control.env import RobotEnv
     from dobot_control.motion import robot_pose_init

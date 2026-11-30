@@ -1,12 +1,14 @@
 """Browse, check and discard recorded episodes.
 
-Layout (written by CollectorSession):
-    <save_root>/<project>/collect_data/<stamp>/{topImg,leftImg,rightImg}/<idx>.jpg
+Layout (written by CollectorSession, single-arm GelSight build):
+    <save_root>/<project>/collect_data/<stamp>/{topImg,leftImg,gel1Img[,gel2Img]}/<idx>.jpg
                                               /observation/<idx>.pkl
+                                              /meta.json   (streams; absent in older episodes)
 Discarded episodes are moved to <save_root>/<project>/trash/<stamp> (never deleted here),
 so they can be restored by moving the directory back.
 """
 import datetime
+import json
 import os
 import pickle
 import shutil
@@ -15,9 +17,29 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-SUBDIRS = ("topImg", "leftImg", "rightImg", "observation")
-EXT = {"topImg": ".jpg", "leftImg": ".jpg", "rightImg": ".jpg", "observation": ".pkl"}
+REQUIRED_IMAGE_DIRS = ("topImg", "leftImg")
+OBS_DIR = "observation"
+DOF = 7
 PKL_KEYS = {"joint_positions", "joint_velocities", "ee_pos_quat", "gripper_position", "control"}
+
+
+def _ext(sub: str) -> str:
+    return ".pkl" if sub == OBS_DIR else ".jpg"
+
+
+def expected_subdirs(path: str) -> List[str]:
+    """Image dirs listed in meta.json (or the required ones plus any *Img dir), then observation."""
+    dirs = list(REQUIRED_IMAGE_DIRS)
+    try:
+        with open(os.path.join(path, "meta.json"), encoding="utf-8") as f:
+            dirs = [s["dir"] for s in json.load(f)["streams"].values()]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        extra = sorted(e.name for e in os.scandir(path) if e.is_dir() and e.name.endswith("Img"))
+    except OSError:
+        extra = []
+    return dirs + [d for d in extra if d not in dirs] + [OBS_DIR]
 
 
 @dataclass
@@ -33,7 +55,7 @@ class EpisodeInfo:
 
     @property
     def frames(self) -> int:
-        return self.counts.get("observation", 0)
+        return self.counts.get(OBS_DIR, 0)
 
     @property
     def ok(self) -> bool:
@@ -75,25 +97,25 @@ def scan_episode(path: str) -> EpisodeInfo:
     """Fast structural check: every stream present, same frame indices, no gaps."""
     info = EpisodeInfo(name=os.path.basename(path.rstrip("/\\")), path=path)
     idx_sets = {}
-    for sub in SUBDIRS:
+    for sub in expected_subdirs(path):
         d = os.path.join(path, sub)
         if not os.path.isdir(d):
             info.issues.append(f"缺少 {sub}/")
             info.counts[sub] = 0
             continue
-        idx = _indices(d, EXT[sub])
+        idx = _indices(d, _ext(sub))
         idx_sets[sub] = idx
         info.counts[sub] = len(idx)
-    obs = idx_sets.get("observation", [])
+    obs = idx_sets.get(OBS_DIR, [])
     if obs:
         info.first_idx, info.last_idx = obs[0], obs[-1]
         if obs[-1] - obs[0] + 1 != len(obs):
             info.issues.append(f"帧号不连续（{obs[0]}..{obs[-1]} 中只有 {len(obs)} 帧）")
-    elif "observation" in idx_sets:
+    elif OBS_DIR in idx_sets:
         info.issues.append("空 episode")
     ref = set(obs)
     for sub, idx in idx_sets.items():
-        if sub != "observation" and set(idx) != ref:
+        if sub != OBS_DIR and set(idx) != ref:
             info.issues.append(f"{sub}：{len(idx)} 张图像，observation {len(obs)} 帧")
     info.size_bytes = _dir_size(path)
     return info
@@ -102,7 +124,8 @@ def scan_episode(path: str) -> EpisodeInfo:
 def verify_episode(info: EpisodeInfo, max_frames: Optional[int] = None) -> EpisodeInfo:
     """Deep check: every pkl loads with the expected keys/shapes and every jpg is non-empty."""
     issues = []
-    obs_dir = os.path.join(info.path, "observation")
+    obs_dir = os.path.join(info.path, OBS_DIR)
+    image_dirs = [d for d in expected_subdirs(info.path) if d != OBS_DIR]
     idx = _indices(obs_dir, ".pkl")
     if max_frames is not None:
         idx = idx[:max_frames]
@@ -114,11 +137,11 @@ def verify_episode(info: EpisodeInfo, max_frames: Optional[int] = None) -> Episo
             missing = PKL_KEYS - set(obs)
             if missing:
                 issues.append(f"{i}.pkl 缺少字段 {sorted(missing)}")
-            elif np.asarray(obs["joint_positions"]).shape != (14,) or np.asarray(obs["control"]).shape != (14,):
-                issues.append(f"{i}.pkl 数组形状不对")
+            elif np.asarray(obs["joint_positions"]).shape != (DOF,) or np.asarray(obs["control"]).shape != (DOF,):
+                issues.append(f"{i}.pkl 数组形状不对（应为 {DOF} 维）")
         except Exception as e:
             issues.append(f"{i}.pkl 无法读取（{type(e).__name__}）")
-        for sub in SUBDIRS[:3]:
+        for sub in image_dirs:
             jp = os.path.join(info.path, sub, f"{i}.jpg")
             if os.path.exists(jp) and os.path.getsize(jp) == 0:
                 issues.append(f"{sub}/{i}.jpg 是空文件")

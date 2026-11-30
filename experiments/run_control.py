@@ -1,7 +1,7 @@
 """Command-line teleoperation + recording (start experiments/launch_nodes.py first).
 
 All logic lives in dobot_control.collector.CollectorSession; this script only wires
-settings, prints events and shows the optional three-camera preview window.
+settings, prints events and shows the optional camera / GelSight preview window.
 
     python experiments/run_control.py                    # real hardware
     python experiments/run_control.py --fake             # no hardware (fake hands/arms/cameras)
@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from typing import Optional
 
 import cv2
-import numpy as np
 import tyro
 
 from dobot_control.collector import CollectorSession
+from dobot_control.preview import compose
 from dobot_control.settings import load_settings
 
 
@@ -59,12 +59,11 @@ def main(args: Args) -> int:
 
     print("-------------------------Ok, let's start------------------------")
     session.start()
-    canvas = np.zeros((480, 640 * 3, 3), dtype=np.uint8)
+    canvas = None
     try:
         while session.state.phase == "running":
             if settings.collect.show_img:
-                for i, img in enumerate(session.latest_images()):
-                    canvas[:, 640 * i:640 * (i + 1)] = img
+                canvas = compose(session.latest_images(), canvas)
                 cv2.imshow("0", canvas)
                 cv2.waitKey(30)
             else:

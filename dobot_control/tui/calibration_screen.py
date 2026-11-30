@@ -3,7 +3,9 @@
     Ports      scripts/1_find_port.py     find master-hand / gripper serial ports
     Offsets    scripts/2_get_offset.py    master-hand joint offsets + trigger range
     Hand check scripts/3_just_buttonA.py  A short press locks/unlocks, live joint angles
-    Cameras    scripts/5_camera_read.py   RealSense serials -> top / left / right
+    Cameras    scripts/5_camera_read.py   RealSense serials -> top / left, GelSight -> gel1 / gel2
+
+Single-arm build: only the left master hand / gripper / follower.
 
 Results are shown first and only written to the ini with the Save buttons. With the fake
 backend nothing is written (dry run) unless allow_write is set.
@@ -30,6 +32,7 @@ from dobot_control.tui.widgets import ConfirmScreen
 LEVEL_STYLE = {"info": "white", "warn": "yellow", "error": "bold red"}
 OFFSET_WARN_RAD = 0.5   # a bigger change usually means the hand was not in the start pose
 NOT_FOUND = "未找到"
+NOT_USED = "（不使用）"
 
 
 def _pad(text: str, width: int) -> str:
@@ -48,8 +51,8 @@ class CalibrationScreen(Screen):
     CalibrationScreen .buttons Button { margin-right: 1; }
     CalibrationScreen .result { height: auto; }
     CalibrationScreen .cam-row { height: auto; }
-    CalibrationScreen .cam-row Label { width: 8; padding: 1 0 0 0; }
-    CalibrationScreen .cam-row Select { width: 30; }
+    CalibrationScreen .cam-row Label { width: 18; padding: 1 0 0 0; }
+    CalibrationScreen .cam-row Select { width: 44; }
     CalibrationScreen #cal-log { height: 10; border: round $accent; }
     """
 
@@ -69,7 +72,7 @@ class CalibrationScreen(Screen):
         with TabbedContent(id="cal-tabs"):
             with TabPane("串口", id="tab-ports"):
                 with VerticalScroll():
-                    yield Static("插好两只主臂和两个夹爪后扫描。先探测主臂（Dynamixel，2M / 1M 波特率），"
+                    yield Static("插好主臂和夹爪后扫描。先探测主臂（Dynamixel，2M / 1M 波特率），"
                                  "再在剩下的串口里找夹爪。",
                                  classes="help")
                     with Horizontal(classes="buttons"):
@@ -79,9 +82,9 @@ class CalibrationScreen(Screen):
             with TabPane("零位", id="tab-offsets"):
                 with VerticalScroll():
                     yield Static("作用：把主臂读数和从臂关节零位对齐。标定后，主臂处于读取时的姿态，"
-                                 "从臂就对应 start_joints（从臂初始位，左臂 -90,0,-90,0,90,90 度，右臂镜像）。\n"
-                                 "操作：可先点「从臂回初始位」让从臂作参照，再把两只主臂摆成和从臂相同的姿态，"
-                                 "松开扳机，然后读取；读取和保存零位本身不会让任何一只臂动。",
+                                 "从臂就对应 start_joints（从臂初始位 -90,0,-90,0,90,90 度）。\n"
+                                 "操作：可先点「从臂回初始位」让从臂作参照，再把主臂摆成和从臂相同的姿态，"
+                                 "松开扳机，然后读取；读取和保存零位本身不会让臂动。",
                                  classes="help")
                     with Horizontal(classes="buttons"):
                         yield Button("从臂回初始位", id="offsets-home")
@@ -99,8 +102,9 @@ class CalibrationScreen(Screen):
                     yield Static("", id="hands-result", classes="result")
             with TabPane("相机", id="tab-cameras"):
                 with VerticalScroll():
-                    yield Static("检测已连接的 RealSense 相机（会重置相机，需要几秒），把序列号分配给 "
-                                 "top / left / right。检测前先关闭其他占用相机的程序。",
+                    yield Static("检测已连接的 RealSense 相机（会重置相机，需要几秒）和 GelSight Mini，"
+                                 "把 RealSense 序列号分配给 top / left，GelSight 分配给 gel1（gel2 预留，可不用）。"
+                                 "检测前先关闭其他占用相机的程序。",
                                  classes="help")
                     with Horizontal(classes="buttons"):
                         yield Button("检测", id="cams-detect", variant="primary")
@@ -111,6 +115,10 @@ class CalibrationScreen(Screen):
                         for k in cal.CAMERA_KEYS:
                             with Horizontal(classes="cam-row"):
                                 yield Label(k)
+                                yield Select([], id=f"cam-{k}", prompt="（请先检测）")
+                        for k in cal.GEL_SLOTS:
+                            with Horizontal(classes="cam-row"):
+                                yield Label(f"GelSight {k}" + ("（预留）" if k == "gel2" else ""))
                                 yield Select([], id=f"cam-{k}", prompt="（请先检测）")
         log = RichLog(id="cal-log", wrap=True, markup=False, max_lines=1000)
         log.border_title = "日志"
@@ -187,7 +195,7 @@ class CalibrationScreen(Screen):
             for e in r.errors:
                 t.append(f"{e}\n", style="red")
             if r.complete:
-                t.append("四个设备全部找到。", style="green")
+                t.append("主臂和夹爪都已找到。", style="green")
         return t
 
     def _scan_ports(self) -> None:
@@ -238,7 +246,7 @@ class CalibrationScreen(Screen):
                 self._home_worker()
 
         self.app.push_screen(ConfirmScreen(
-            "两台从臂将运动到初始位（左臂 -90,0,-90,0,90,90 度，右臂镜像）。\n"
+            "从臂将运动到初始位（-90,0,-90,0,90,90 度）。\n"
             "请确认从臂周围没有人和障碍物。"), done)
 
     @work(thread=True, group="home")
@@ -347,7 +355,7 @@ class CalibrationScreen(Screen):
         hc, self.hand_check = self.hand_check, None
         if hc:
             hc.stop()
-            self.cal_log("info", "手柄检查已停止，两只主臂已锁定")
+            self.cal_log("info", "手柄检查已停止，主臂已锁定")
             try:
                 self._hands_stopped()
             except Exception:
@@ -362,25 +370,24 @@ class CalibrationScreen(Screen):
             self._stop_hands()
             return
         t = Text()
-        for i, name in enumerate(("左主臂", "右主臂")):
-            t.append(f"{name}  ")
-            t.append(" 已解锁 " if s.unlocked[i] else " 已锁定 ",
-                     style="bold black on yellow" if s.unlocked[i] else "grey50")
-            if s.keys is not None:
-                a, b = s.keys[i][0], s.keys[i][1]
-                t.append(f"   A {'按下' if a == 0 else '松开'}  B {'按下' if b == 0 else '松开'}")
-            t.append("\n")
-            if s.joints is not None:
-                j = s.joints[7 * i:7 * i + 7]
-                t.append("  关节角（度） " + "  ".join(f"{v:7.1f}" for v in np.rad2deg(j[:6])))
-                t.append(f"   扳机 {j[6]:.2f}\n")
+        t.append("主臂  ")
+        t.append(" 已解锁 " if s.unlocked else " 已锁定 ",
+                 style="bold black on yellow" if s.unlocked else "grey50")
+        if s.keys is not None:
+            a, b = s.keys[0], s.keys[1]
+            t.append(f"   A {'按下' if a == 0 else '松开'}  B {'按下' if b == 0 else '松开'}")
+        t.append("\n")
+        if s.joints is not None:
+            j = s.joints[:7]
+            t.append("  关节角（度） " + "  ".join(f"{v:7.1f}" for v in np.rad2deg(j[:6])))
+            t.append(f"   扳机 {j[6]:.2f}\n")
         self.query_one("#hands-result", Static).update(t)
 
     # ------------------------------------------------------------------ cameras
     def _detect_cams(self) -> None:
         self._close_view()  # detection resets the devices
         self.query_one("#cams-detect", Button).disabled = True
-        self.cal_log("info", "正在检测 RealSense 相机 ...")
+        self.cal_log("info", "正在检测 RealSense 相机和 GelSight ...")
         self._detect_worker()
 
     @work(thread=True, group="cams")
@@ -397,47 +404,84 @@ class CalibrationScreen(Screen):
         if res is None:
             return
         self.camera_result = res
-        t = Text(f"找到 {len(res.found)} 个：{', '.join(res.found) or '无'}\n")
+        t = Text(f"RealSense 找到 {len(res.found)} 个：{', '.join(res.found) or '无'}\n")
         for k, serial in res.assigned.items():
             ok = serial in res.found
             t.append(f"  {k:<6}{serial:<16}")
             t.append("已连接\n" if ok else "未连接\n", style="green" if ok else "red")
         if res.unassigned:
             t.append(f"未分配：{', '.join(res.unassigned)}\n", style="yellow")
+        gel_ids = [d.serial for d in res.gel_found]
+        t.append(f"GelSight 找到 {len(gel_ids)} 个：" +
+                 (", ".join(f"{d.serial}（{d.path}）" for d in res.gel_found) or "无") + "\n")
+        if res.gel_error:
+            t.append(f"GelSight 检测失败：{res.gel_error}\n", style="red")
+        for k, dev in res.gel_assigned.items():
+            if not dev:
+                t.append(f"  {k:<6}（不使用）\n", style="grey50")
+                continue
+            ok = any(dev.lower() in d.name.lower() for d in res.gel_found) or dev.startswith("/dev/") or dev.isdigit()
+            t.append(f"  {k:<6}{dev:<16}")
+            t.append("已连接\n" if ok else "未连接\n", style="green" if ok else "red")
         self.query_one("#cams-result", Static).update(t)
         options = sorted(set(res.found) | set(res.assigned.values()))
         for k in cal.CAMERA_KEYS:
             sel = self.query_one(f"#cam-{k}", Select)
             sel.set_options([(o + ("" if o in res.found else "（未连接）"), o) for o in options])
             sel.value = res.assigned[k]
+        gel_options = sorted(set(gel_ids) | {v for v in res.gel_assigned.values() if v})
+        for k in cal.GEL_SLOTS:
+            sel = self.query_one(f"#cam-{k}", Select)
+            sel.set_options([(NOT_USED, "")] +
+                            [(o + ("" if o in gel_ids else "（未连接）"), o) for o in gel_options])
+            cur = res.gel_assigned.get(k, "")
+            if k == "gel1" and not cur and gel_ids:
+                cur = gel_ids[0]   # one sensor found and nothing assigned yet: propose it
+            sel.value = cur
         self.query_one("#cams-save", Button).disabled = False
-        self.cal_log("info", f"找到 {len(res.found)} 个相机")
+        self.cal_log("info", f"找到 {len(res.found)} 个 RealSense、{len(gel_ids)} 个 GelSight")
+
+    def _gel_values(self) -> Dict[str, str]:
+        out = {}
+        for k in cal.GEL_SLOTS:
+            v = self.query_one(f"#cam-{k}", Select).value
+            out[k] = v if isinstance(v, str) else ""
+        return out
 
     def _save_cams(self) -> None:
         values = {k: self.query_one(f"#cam-{k}", Select).value for k in cal.CAMERA_KEYS}
         if any(not isinstance(v, str) for v in values.values()):
-            self.notify("请为三个位置都分配相机", severity="error")
+            self.notify("请为 top / left 都分配相机", severity="error")
             return
-        if len(set(values.values())) != 3:
-            self.notify("三个相机必须是不同的序列号", severity="error")
+        if len(set(values.values())) != len(values):
+            self.notify("各相机必须是不同的序列号", severity="error")
             return
-        if values == load_ini_data_camera():
+        gel = self._gel_values()
+        used = [v for v in gel.values() if v]
+        if len(set(used)) != len(used):
+            self.notify("两个 GelSight 槽位不能是同一个设备", severity="error")
+            return
+        if values == load_ini_data_camera() and gel == cal.gel_assigned():
             self.notify("没有改动")
             return
         if not self._write_guard("相机"):
             return
-        cal.save_cameras(values)
-        self.cal_log("info", f"相机已写入 ini：{values}")
-        self.notify("相机已保存")
+        cal.save_cameras(values, gel)
+        self.cal_log("info", f"相机已写入 ini：{values}，GelSight：{gel}")
+        self.notify("相机已保存" + ("" if used else "（未分配 GelSight）"))
 
     # ------------------------------------------------------------------ camera window
     def _view_assignment(self) -> Dict[str, str]:
-        """Serials chosen in the selects (after Detect), otherwise the ini."""
+        """Devices chosen in the selects (after Detect), otherwise the ini."""
         assigned = load_ini_data_camera()
         for k in cal.CAMERA_KEYS:
             v = self.query_one(f"#cam-{k}", Select).value
             if isinstance(v, str):
                 assigned[k] = v
+        gel = cal.gel_assigned()
+        if self.camera_result is not None:
+            gel = self._gel_values()
+        assigned.update(gel)
         return assigned
 
     def _toggle_view(self) -> None:
@@ -471,7 +515,7 @@ class CalibrationScreen(Screen):
     def _view_opened_ui(self) -> None:
         b = self.query_one("#cams-view", Button)
         b.disabled, b.label = False, "关闭窗口"
-        self.cal_log("info", "相机窗口已打开（top | left | right）")
+        self.cal_log("info", "相机窗口已打开（top | left | GelSight）")
 
     def _view_closed_ui(self) -> None:
         b = self.query_one("#cams-view", Button)

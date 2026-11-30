@@ -40,12 +40,11 @@ class RobotEnv:
     def __len__(self):
         return 0
 
-    def step(self, joints: np.ndarray, flag_in: np.ndarray) -> Dict[str, Any]:
+    def step(self, joints: np.ndarray) -> Dict[str, Any]:
         """Step the environment forward.
 
         Args:
             joints: joint angles command to step the environment with.
-            flag_in
 
         Returns:
             obs: observation from the environment.
@@ -55,7 +54,7 @@ class RobotEnv:
         ), f"input:{len(joints)}, robot:{self._robot.num_dofs()}"
         assert self._robot.num_dofs() == len(joints)
         tic = time.time()
-        self._robot.command_joint_state(joints, flag_in)
+        self._robot.command_joint_state(joints)
         toc = time.time()
 
         # print("command_joint_state", toc-tic)

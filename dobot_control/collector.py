@@ -1,23 +1,25 @@
-"""Teleoperation + recording core, shared by the CLI (experiments/run_control.py), TUI and GUI.
+"""Teleoperation + recording core, shared by the CLI (experiments/run_control.py) and the TUI.
 
-The control logic is a port of the original run_control.py loop:
+Single-arm GelSight build: one leader (left master hand) drives one follower (left Dobot arm).
   * master-hand buttons -> lock/unlock (A short), servo on/off (A long), record start/stop (B)
-  * when a hand starts servoing the follower is interpolated to the leader pose first
+  * when servoing starts the follower is interpolated to the leader pose first
   * every servo step is jump-checked and safety-checked before being sent
-  * while recording, each step saves topImg/leftImg/rightImg/{idx}.jpg and observation/{idx}.pkl
+  * while recording, each step saves one jpg per stream and observation/{idx}.pkl:
+        topImg/ leftImg/            RealSense top and left-wrist cameras
+        gel1Img/ (gel2Img/)         GelSight Mini tactile images (when [GELSIGHT] is enabled)
+        observation/{idx}.pkl       joint_positions(7) joint_velocities ee_pos_quat gripper_position control(7)
+    plus meta.json describing the streams.
 
-Differences from the original script (intentional):
-  * frame index restarts at 1 for every episode (was: kept counting across episodes)
-  * a new episode never reuses an existing directory (same-second starts get stamp+1)
-  * errors (jump check, safety, camera death) stop the session with a red light and an
-    `error` state instead of assert/exit(); the process is not killed
+Errors (jump check, safety, camera / sensor death) stop the session with a red light and an
+`error` state instead of assert/exit(); the process is not killed.
 """
 import collections
 import datetime
+import json
 import os
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Callable, Deque, List, Optional, Tuple
 
 import cv2
@@ -26,16 +28,19 @@ import numpy as np
 from dobot_control.settings import Settings
 from dobot_control.utils import mk_dir, wait_period
 from dobot_control.format_obs import save_frame
-from dobot_control.motion import dynamic_approach, robot_pose_init, servo_action_check, set_light
+from dobot_control.motion import GRIPPER, dynamic_approach, robot_pose_init, servo_action_check, set_light
 from dobot_control.safety import check_command
 
-CAMERA_NAMES = ("top", "left", "right")
-IMAGE_DIRS = ("topImg", "leftImg", "rightImg")
-HANDS = ("left", "right")
-HAND_ZH = ("左主臂", "右主臂")
-
+REALSENSE_STREAMS = (("top", True), ("left", False))   # (name, rotate 180)
+GEL_SLOTS = ("gel1", "gel2")
+HAND_ZH = "主臂"
+DOF = 7
 
 ZMQ_TIMEOUT_MS = 10000   # robot server silent this long -> error instead of hanging forever
+
+
+def image_dir(stream: str) -> str:
+    return f"{stream}Img"
 
 
 class CollectorError(RuntimeError):
@@ -59,8 +64,8 @@ class Event:
 @dataclass
 class CollectorState:
     phase: str = "idle"                    # idle | connecting | ready | running | stopped | error
-    unlocked: Tuple[bool, bool] = (False, False)
-    servo: Tuple[bool, bool] = (False, False)
+    unlocked: bool = False
+    servo: bool = False
     recording: bool = False
     light: str = "dark"
     robot_type: Optional[str] = None
@@ -68,26 +73,42 @@ class CollectorState:
     frames: int = 0                        # frames saved in the current/last episode
     episodes_recorded: int = 0
     loop_hz: float = 0.0
-    camera_fps: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    camera_names: Tuple[str, ...] = ()
+    camera_fps: Tuple[float, ...] = ()
     error: Optional[str] = None
     save_dir: str = ""
 
 
 # --------------------------------------------------------------------------- cameras
-class CameraWorker:
-    """Continuously reads one camera and keeps the latest BGR frame."""
+def crop_fraction(img: np.ndarray, crop: Tuple[float, float, float, float]) -> np.ndarray:
+    """Crop each side by a fraction (top, bottom, left, right), then scale back to the source size."""
+    h, w = img.shape[:2]
+    top_pct, bottom_pct, left_pct, right_pct = crop
+    top_px = max(0, min(int(top_pct * h), h - 1))
+    bottom_px = max(0, min(int(bottom_pct * h), h - 1 - top_px))
+    left_px = max(0, min(int(left_pct * w), w - 1))
+    right_px = max(0, min(int(right_pct * w), w - 1 - left_px))
+    return cv2.resize(img[top_px:h - bottom_px, left_px:w - right_px], (w, h))
 
-    def __init__(self, camera, index: int, top_crop: Tuple[float, float, float, float]):
+
+class CameraWorker:
+    """Continuously reads one camera / tactile sensor and keeps the latest BGR frame.
+
+    `camera.read()` returns (rgb, depth-or-None); the worker converts to BGR and applies the
+    optional fractional crop (top camera)."""
+
+    def __init__(self, camera, name: str, shape: Tuple[int, int] = (480, 640),
+                 crop: Optional[Tuple[float, float, float, float]] = None, jpeg_quality: int = 95):
         self._camera = camera
-        self.index = index
-        self.name = CAMERA_NAMES[index]
-        self._crop = top_crop
+        self.name = name
+        self._crop = crop
+        self.jpeg_quality = jpeg_quality
         self._lock = threading.Lock()
-        self._frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        self._frame = np.zeros((shape[0], shape[1], 3), dtype=np.uint8)
         self._stop = threading.Event()
         self._times: Deque[float] = collections.deque(maxlen=30)
         self.error: Optional[str] = None
-        self._thread = threading.Thread(target=self._run, name=f"cam-{self.name}", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=f"cam-{name}", daemon=True)
 
     def start(self):
         self._thread.start()
@@ -103,17 +124,8 @@ class CameraWorker:
             self._thread.join(timeout)
 
     def _process(self, rgb: np.ndarray) -> np.ndarray:
-        if self.index != 0:
-            return rgb[:, :, ::-1]
-        # top camera: crop each side by a fraction, then scale back to the source size
-        h, w, _ = rgb.shape
-        top_pct, bottom_pct, left_pct, right_pct = self._crop
-        top_px = max(0, min(int(top_pct * h), h - 1))
-        bottom_px = max(0, min(int(bottom_pct * h), h - 1 - top_px))
-        left_px = max(0, min(int(left_pct * w), w - 1))
-        right_px = max(0, min(int(right_pct * w), w - 1 - left_px))
-        cropped = rgb[top_px:h - bottom_px, left_px:w - right_px, ::-1]
-        return cv2.resize(cropped, (w, h))
+        bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+        return crop_fraction(bgr, self._crop) if self._crop else bgr
 
     def _run(self):
         try:
@@ -139,11 +151,11 @@ class CameraWorker:
 
 # --------------------------------------------------------------------------- buttons
 class ButtonMonitor:
-    """Translates master-hand button edges into the what_to_do[2, 3] state.
+    """Translates master-hand button edges into what_to_do = [unlocked, servo, recording].
 
-    what_to_do[i] = [unlocked, servo, recording]; recording is only used in row 0.
-    Logic is identical to button_monitor_realtime() in the original run_control.py:
-    B (either hand) toggles recording, but only starts it while at least one hand servos.
+    Same logic as button_monitor_realtime() in the original run_control.py, for one hand:
+    A short -> lock/unlock, A long (>1 s) -> servo on/off, B toggles recording but only
+    starts it while the hand servos.
     """
 
     def __init__(self, agent, on_new_episode: Callable[[], None], log: Callable[[str, str], None],
@@ -153,19 +165,17 @@ class ButtonMonitor:
         self._log = log
         self._sensor_protection = sensor_protection
         self.lock = threading.Lock()
-        self.what_to_do = np.zeros((2, 3), dtype=int)
-        self.keys_press_count = np.zeros((2, 3), dtype=int)
+        self.what_to_do = np.zeros(3, dtype=int)
+        self.keys_press_count = np.zeros(3, dtype=int)
         self.falling = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="buttons", daemon=True)
 
     def start(self):
-        # The original compared the first read against all-zeros; with idle buttons (=1) that
-        # produced a phantom B release which armed recording (count 0 -> 1). Take the first real
-        # read as the baseline (synchronously, so no press can slip in before it) and arm B
-        # explicitly: same behaviour, without phantom edges.
-        self._baseline = self._agent.get_keys()
-        self.keys_press_count[0, 2] = 1
+        # Take the first real read as the baseline (idle buttons read 1) and arm B explicitly,
+        # so no phantom edge starts a recording.
+        self._baseline = np.asarray(self._agent.get_keys())
+        self.keys_press_count[2] = 1
         self._thread.start()
 
     def stop(self):
@@ -182,65 +192,55 @@ class ButtonMonitor:
     # Programmatic equivalents of a B press (for keyboard / UI control).
     def request_recording(self, on: bool) -> bool:
         with self.lock:
-            servo_any = self.what_to_do[0, 1] or self.what_to_do[1, 1]
-            if on and not self.what_to_do[0, 2] and servo_any:
+            if on and not self.what_to_do[2] and self.what_to_do[1]:
                 self._start_recording_locked()
-                self.keys_press_count[0, 2] = (self.keys_press_count[0, 2] | 1) + 1  # even: next B stops
+                self.keys_press_count[2] = (self.keys_press_count[2] | 1) + 1   # even: next B stops
                 return True
-            if not on and self.what_to_do[0, 2]:
-                self.what_to_do[0, 2] = 0
-                self.keys_press_count[0, 2] = self.keys_press_count[0, 2] | 1        # odd: next B starts
+            if not on and self.what_to_do[2]:
+                self.what_to_do[2] = 0
+                self.keys_press_count[2] = self.keys_press_count[2] | 1         # odd: next B starts
                 return True
         return False
 
     def _start_recording_locked(self):
-        self.what_to_do[0, 2] = 1
+        self.what_to_do[2] = 1
         self._on_new_episode()
 
     def _run(self):
         last_keys = self._baseline
-        start_press = np.zeros((2, 2), dtype=int)
-        tic = [0.0, 0.0]
+        a_pressed = False
+        tic = 0.0
         while not self._stop.is_set() and not self.falling:
-            now_keys = self._agent.get_keys()
+            now_keys = np.asarray(self._agent.get_keys())
             dev_keys = now_keys - last_keys
             with self.lock:
                 # button A: short press -> lock/unlock, long press -> servo on/off
-                for i in range(2):
-                    if dev_keys[i, 0] == -1:
-                        tic[i] = time.time()
-                        start_press[i, 0] = 1
-                    if dev_keys[i, 0] == 1 and start_press[i, 0]:
-                        start_press[i, 0] = 0
-                        held = time.time() - tic[i]
-                        if held < 0.5:
-                            self.keys_press_count[i, 0] += 1
-                            self.what_to_do[i, 0] = self.keys_press_count[i, 0] % 2
-                            self._log("info", f"{HAND_ZH[i]} A 键："
-                                              f"{'解锁' if self.what_to_do[i, 0] else '锁定'}")
-                        elif held > 1:
-                            self.keys_press_count[i, 1] += 1
-                            self.what_to_do[i, 1] = self.keys_press_count[i, 1] % 2
-                            self._log("info", f"{HAND_ZH[i]} A 键："
-                                              f"{'开始同步' if self.what_to_do[i, 1] else '停止同步'}")
-                # button B (either hand): toggle recording while at least one hand servos
-                for i in range(2):
-                    if dev_keys[i, 1] == -1:
-                        start_press[i, 1] = 1
-                    if dev_keys[i, 1] == 1:
-                        start_press[i, 1] = 0
-                        if self.keys_press_count[0, 2] % 2 == 1:
-                            if self.keys_press_count[0, 1] % 2 == 1 or self.keys_press_count[1, 1] % 2 == 1:
-                                self._start_recording_locked()
-                                self.keys_press_count[0, 2] += 1
-                        else:
-                            self.what_to_do[0, 2] = 0
-                            self.keys_press_count[0, 2] += 1
-                if self._sensor_protection:
-                    for i in range(2):
-                        if now_keys[i, 2] and self.what_to_do[i, 0]:
-                            self._agent.set_torque(2, True)
-                            self.falling = True
+                if dev_keys[0] == -1:
+                    tic = time.time()
+                    a_pressed = True
+                if dev_keys[0] == 1 and a_pressed:
+                    a_pressed = False
+                    held = time.time() - tic
+                    if held < 0.5:
+                        self.keys_press_count[0] += 1
+                        self.what_to_do[0] = self.keys_press_count[0] % 2
+                        self._log("info", f"{HAND_ZH} A 键：{'解锁' if self.what_to_do[0] else '锁定'}")
+                    elif held > 1:
+                        self.keys_press_count[1] += 1
+                        self.what_to_do[1] = self.keys_press_count[1] % 2
+                        self._log("info", f"{HAND_ZH} A 键：{'开始同步' if self.what_to_do[1] else '停止同步'}")
+                # button B (on release): toggle recording, start only while servoing
+                if dev_keys[1] == 1:
+                    if self.keys_press_count[2] % 2 == 1:
+                        if self.keys_press_count[1] % 2 == 1:
+                            self._start_recording_locked()
+                            self.keys_press_count[2] += 1
+                    else:
+                        self.what_to_do[2] = 0
+                        self.keys_press_count[2] += 1
+                if self._sensor_protection and now_keys[2] and self.what_to_do[0]:
+                    self._agent.set_torque(True)
+                    self.falling = True
             last_keys = now_keys
 
 
@@ -256,20 +256,18 @@ class CollectorSession:
         self._state_lock = threading.Lock()
         self._stop = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
-        self.fake_hands = None  # FakeLeaderHand pair when backend == "fake" (for tests / UI)
+        self.fake_hand = None   # FakeLeaderHand when backend == "fake" (for tests / UI)
         self.cameras: List[CameraWorker] = []
         self.buttons: Optional[ButtonMonitor] = None
         self.env = None
         self.agent = None
         # everything opened in _connect(), released by stop() so a new session can reopen it
         self._raw_cameras: list = []
-        self._opened_hands: list = []
         self._robot_client = None
         self._released = False
         # loop variables (same names as the original script)
-        self._last_status = np.zeros((2, 3), dtype=int)
+        self._last_status = np.zeros(3, dtype=int)
         self._start_servo = False
-        self._flag_in = np.array([0, 0])
         self._last_action = None
         self._obs = None
         self._safe_limit = 0
@@ -298,8 +296,8 @@ class CollectorSession:
     def snapshot(self) -> CollectorState:
         with self._state_lock:
             st = self.state
-        cams = tuple(round(c.fps(), 1) for c in self.cameras) if self.cameras else (0.0, 0.0, 0.0)
-        return replace(st, camera_fps=cams)
+        return replace(st, camera_names=tuple(c.name for c in self.cameras),
+                       camera_fps=tuple(round(c.fps(), 1) for c in self.cameras))
 
     def latest_images(self) -> List[np.ndarray]:
         return [c.latest() for c in self.cameras]
@@ -310,7 +308,7 @@ class CollectorSession:
 
     # ------------------------------------------------------------- lifecycle
     def connect(self) -> None:
-        """Open cameras, master hands and follower arms, then move the arms home."""
+        """Open cameras, GelSight, the master hand and the follower arm, then move the arm home."""
         self._set(phase="connecting", error=None)
         try:
             self._connect()
@@ -320,21 +318,35 @@ class CollectorSession:
         self._set(phase="ready")
         self.log("info", "就绪：长按 A 开始同步，按 B 开始录制")
 
+    def _gel_devices(self):
+        gel = self.settings.gelsight
+        devices = gel.devices()
+        if gel.enabled and not devices and self.backend == "fake":
+            return {"gel1": "fake"}           # simulate one sensor even before calibration
+        if gel.enabled and not devices:
+            raise CollectorError("已启用 GelSight 但没有配置设备：在标定页「相机」检测并保存，"
+                                 "或在设置页「触觉」里关闭 GelSight")
+        return devices
+
     def _connect(self) -> None:
-        net = self.settings.network
+        net, gel = self.settings.network, self.settings.gelsight
         mk_dir(self.state.save_dir)
+        gel_devices = self._gel_devices()
+        gel_shape = (gel.height, gel.width)
 
         if self.backend == "fake":
-            from dobot_control.agents.agent import BimanualAgent
-            from dobot_control.fake import build_fake_backend
-            cams, hands, robot_client = build_fake_backend()
-            self._raw_cameras = cams
-            self.fake_hands = hands
-            self.agent = BimanualAgent(hands[0], hands[1])
+            from dobot_control.fake import FakeCamera, FakeLeaderHand, FakeRobot
+            for name, _ in REALSENSE_STREAMS:
+                self._raw_cameras.append((name, FakeCamera(name)))
+            for slot in gel_devices:
+                self._raw_cameras.append((slot, FakeCamera(slot, size=(gel.width, gel.height), tactile=True)))
+            self.fake_hand = FakeLeaderHand("LEFT")
+            self.agent = self.fake_hand
+            robot_client = FakeRobot()
             robot_type = "Nova 2" if net.robot_type == "auto" else net.robot_type
         else:
-            from dobot_control.agents.agent import BimanualAgent
             from dobot_control.agents.dobot_agent import DobotAgent
+            from dobot_control.cameras.gelsight_camera import GelSightCamera
             from dobot_control.cameras.realsense_camera import RealSenseCamera
             from dobot_control.config import load_ini_data_camera, load_ini_data_hands
             from dobot_control.robots.controller_info import firmware_error, get_robot_type
@@ -342,34 +354,44 @@ class CollectorSession:
 
             camera_ids = load_ini_data_camera()
             self.log("info", "正在打开相机...")
-            for key, flip in (("top", True), ("left", False), ("right", True)):
-                self._raw_cameras.append(RealSenseCamera(flip=flip, device_id=camera_ids[key]))
-            cams = self._raw_cameras
+            for name, flip in REALSENSE_STREAMS:
+                self._raw_cameras.append((name, RealSenseCamera(flip=flip, device_id=camera_ids[name])))
+            for slot, device in gel_devices.items():
+                self.log("info", f"正在打开 GelSight {slot}（{device}）...")
+                self._raw_cameras.append((slot, GelSightCamera(device, size=(gel.width, gel.height),
+                                                               border=gel.border)))
             self.log("info", "正在打开主臂...")
             _, hands_dict = load_ini_data_hands()
-            for side, section in (("LEFT", "HAND_LEFT"), ("RIGHT", "HAND_RIGHT")):
-                self._opened_hands.append(DobotAgent(side, hands_dict[section]))
-            self.agent = BimanualAgent(*self._opened_hands)
+            self.agent = DobotAgent("LEFT", hands_dict["HAND_LEFT"])
             self.log("info", f"正在连接从臂服务 {net.zmq_host}:{net.zmq_port}...")
             robot_client = ZMQClientRobot(port=net.zmq_port, host=net.zmq_host, timeout_ms=ZMQ_TIMEOUT_MS)
             self._robot_client = robot_client
             if net.check_firmware:
-                for ip, name in ((net.left_ip, "左臂"), (net.right_ip, "右臂")):
-                    err = firmware_error(ip, name)
-                    if err:
-                        raise CollectorError(err)
+                err = firmware_error(net.left_ip, "从臂")
+                if err:
+                    raise CollectorError(err)
             robot_type = get_robot_type(net.left_ip) if net.robot_type == "auto" else net.robot_type
             if robot_type is None:
                 raise CollectorError(f"无法从 {net.left_ip} 获取机型")
 
-        self.cameras = [CameraWorker(cam, i, self.settings.collect.top_crop) for i, cam in enumerate(cams)]
+        for name, cam in self._raw_cameras:
+            if name in GEL_SLOTS:
+                self.cameras.append(CameraWorker(cam, name, shape=gel_shape, jpeg_quality=gel.jpeg_quality))
+            else:
+                crop = self.settings.collect.top_crop if name == "top" else None
+                self.cameras.append(CameraWorker(cam, name, crop=crop,
+                                                 jpeg_quality=self.settings.collect.jpeg_quality))
         for c in self.cameras:
             c.start()
         time.sleep(2)  # let the camera threads fill their first frames (as before)
-        self.log("info", "相机线程已启动")
+        self.log("info", "相机线程已启动：" + " / ".join(c.name for c in self.cameras))
 
         from dobot_control.env import RobotEnv
         self.env = RobotEnv(robot_client)
+        dofs = self.env.robot().num_dofs()
+        if dofs != DOF:
+            raise CollectorError(f"从臂服务报告 {dofs} 个自由度，单臂版需要 {DOF} 个"
+                                 "（是否连到了双臂版的 launch_nodes？）")
         for do in (1, 2, 3):
             self.env.set_do_status([do, 0])
         self.log("info", f"机型：{robot_type}，从臂正在回到初始位...")
@@ -416,22 +438,23 @@ class CollectorSession:
             self._set(phase="stopped")
 
     def _release(self) -> None:
-        """Close cameras, master-hand serial ports and the robot-server connection (once)."""
+        """Close cameras, GelSight, the master-hand serial port and the robot-server connection (once)."""
         if self._released:
             return
         self._released = True
         if self.buttons:
-            self.buttons.join(1.0)          # it polls the hands; stop it before closing them
+            self.buttons.join(1.0)          # it polls the hand; stop it before closing it
         for c in self.cameras:
             c.join(2.0)
-        for cam in self._raw_cameras:
+        for _, cam in self._raw_cameras:
             try:
                 getattr(cam, "stop", lambda: None)()
             except Exception:
                 pass
-        for hand in self._opened_hands:
+        close = getattr(self.agent, "close", None)
+        if close and self.backend == "real":
             try:
-                hand.close()
+                close()
             except Exception:
                 pass
         if self._robot_client is not None:
@@ -459,7 +482,7 @@ class CollectorSession:
 
     # ------------------------------------------------------------- recording API
     def start_recording(self) -> bool:
-        """Same as pressing B to start; only works while at least one hand servos."""
+        """Same as pressing B to start; only works while the hand servos."""
         return bool(self.buttons and self.buttons.request_recording(True))
 
     def stop_recording(self) -> bool:
@@ -473,6 +496,24 @@ class CollectorSession:
         self._episode_stamp = stamp
         self._idx = 0
         self._set(episode=str(stamp), frames=0)
+
+    def _write_meta(self, episode_dir: str) -> None:
+        streams = {}
+        for c in self.cameras:
+            h, w = c.latest().shape[:2]
+            streams[c.name] = {"dir": image_dir(c.name), "width": w, "height": h,
+                               "kind": "gelsight" if c.name in GEL_SLOTS else "realsense"}
+        meta = {
+            "format": "xtrainer-single-arm-gelsight/1",
+            "arm": "left",
+            "dof": DOF,
+            "robot_type": self.state.robot_type,
+            "streams": streams,
+            "gelsight": {k: v for k, v in asdict(self.settings.gelsight).items()},
+            "started": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        with open(os.path.join(episode_dir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
 
     def _light(self, color: str, status: int, track: bool = True) -> None:
         """Switch the tower light. `track=False` reproduces the original script, which turned
@@ -497,47 +538,39 @@ class CollectorSession:
         self._last_status = what_to_do
 
         # button A short press: lock / unlock
-        for i in range(2):
-            if dev[i, 0] != 0:
-                agent.set_torque(i, not what_to_do[i, 0])
+        if dev[0] != 0:
+            agent.set_torque(not what_to_do[0])
 
-        # button A long press: a hand started servoing -> approach the leader pose first
-        if dev[0, 1] == 1 or dev[1, 1] == 1:
+        # button A long press: servo started -> approach the leader pose first
+        if dev[1] == 1:
             self.log("info", "从臂正在插值靠近主臂姿态")
-            for i in range(2):
-                if what_to_do[i, 1]:
-                    agent.set_torque(i, True)
-            self._flag_in = np.array([what_to_do[0, 1], what_to_do[1, 1]])
+            agent.set_torque(True)
             try:
-                self._last_action = dynamic_approach(env, agent, self._flag_in)
+                self._last_action = dynamic_approach(env, agent)
             except AssertionError:
                 raise CollectorError("主臂与从臂姿态相差过大，"
                                      "请把主臂摆到接近从臂的姿态后重试")
-            for i in range(2):
-                if what_to_do[i, 0] and what_to_do[i, 1]:
-                    agent.set_torque(i, False)
+            if what_to_do[0]:
+                agent.set_torque(False)
             self._start_servo = True
             self._obs = env.get_obs()
             if self._curr_light != "green":
                 self._light("yellow", 1)
 
-        # servo stopped on a hand
-        if dev[0, 1] == -1 or dev[1, 1] == -1:
-            self._flag_in = np.array([what_to_do[0, 1], what_to_do[1, 1]])
-            if what_to_do[0, 1] == 0 and what_to_do[1, 1] == 0:
-                self._light("green", 0, track=False)
+        # servo stopped
+        if dev[1] == -1:
+            self._light("green", 0, track=False)
 
         # recording transitions (bookkeeping only; the light is switched inside the servo branch)
-        if dev[0, 2] == 1:
+        if dev[2] == 1:
             self.log("info", f"开始录制 {self.state.episode}")
-        elif dev[0, 2] == -1:
+        elif dev[2] == -1:
             self._set(episodes_recorded=self.state.episodes_recorded + 1)
             self.log("info", f"已停止录制 {self.state.episode}（{self.state.frames} 帧）")
 
-        if (what_to_do[0, 1] or what_to_do[1, 1]) and self._start_servo:
+        if what_to_do[1] and self._start_servo:
             action = agent.act({})
-            ok, action = servo_action_check(action, self._last_action, self._flag_in,
-                                            self.settings.safety.servo_step_limit)
+            ok, action = servo_action_check(action, self._last_action, self.settings.safety.servo_step_limit)
             if not ok:
                 raise CollectorError("关节跳变过大（关节详情见终端输出）")
 
@@ -545,24 +578,23 @@ class CollectorSession:
                 self._safe_limit += 1
             else:
                 warnings = check_command(action, self._last_action, self._total_time, self.state.robot_type,
-                                         (bool(what_to_do[0, 1]), bool(what_to_do[1, 1])), self.settings.safety)
+                                         self.settings.safety)
                 if warnings:
                     for w in warnings:
                         self.log("warn", w)
                     raise CollectorError("安全保护：" + "；".join(warnings))
 
             # button B: recording indicator
-            if dev[0, 2] == 1:
+            if dev[2] == 1:
                 self._light("green", 1)
-            elif dev[0, 2] == -1:
+            elif dev[2] == -1:
                 self._light("yellow", 1)
 
-            if what_to_do[0, 2] == 1:
+            if what_to_do[2] == 1:
                 self._save(action)
 
-            self._obs = env.step(action, self._flag_in)
-            self._obs["joint_positions"][6] = action[6]
-            self._obs["joint_positions"][13] = action[13]
+            self._obs = env.step(action)
+            self._obs["joint_positions"][GRIPPER] = action[GRIPPER]
             self._last_action = action
         else:
             self._start_servo = False
@@ -573,19 +605,21 @@ class CollectorSession:
         if hz > 0:
             wait_period(1000.0 / hz, tic)
         self._total_time = time.time() - tic
-        self._set(unlocked=(bool(what_to_do[0, 0]), bool(what_to_do[1, 0])),
-                  servo=(bool(what_to_do[0, 1]), bool(what_to_do[1, 1])),
-                  recording=bool(what_to_do[0, 2]),
+        self._set(unlocked=bool(what_to_do[0]), servo=bool(what_to_do[1]),
+                  recording=bool(what_to_do[2]),
                   loop_hz=round(1.0 / self._total_time, 1) if self._total_time > 0 else 0.0)
 
     def _save(self, action: np.ndarray) -> None:
         self._idx += 1
         episode_dir = os.path.join(self.state.save_dir, str(self._episode_stamp))
-        params = [int(cv2.IMWRITE_JPEG_QUALITY), int(self.settings.collect.jpeg_quality)]
-        for cam, sub in zip(self.cameras, IMAGE_DIRS):
-            d = os.path.join(episode_dir, sub)
+        if self._idx == 1:
+            mk_dir(episode_dir)
+            self._write_meta(episode_dir)
+        for cam in self.cameras:
+            d = os.path.join(episode_dir, image_dir(cam.name))
             mk_dir(d)
-            cv2.imwrite(os.path.join(d, f"{self._idx}.jpg"), cam.latest(), params)
+            cv2.imwrite(os.path.join(d, f"{self._idx}.jpg"), cam.latest(),
+                        [int(cv2.IMWRITE_JPEG_QUALITY), int(cam.jpeg_quality)])
         obs_dir = os.path.join(episode_dir, "observation") + os.sep
         mk_dir(obs_dir)
         save_frame(obs_dir, self._idx, self._obs, action)
