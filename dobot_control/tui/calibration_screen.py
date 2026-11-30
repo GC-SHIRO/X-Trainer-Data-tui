@@ -167,7 +167,7 @@ class CalibrationScreen(Screen):
     def action_back(self) -> None:
         self._stop_hands()
         self._close_view()
-        self.app.pop_screen()
+        self.dismiss(None)   # (not pop_screen) so the app's callback reloads [GELSIGHT]
 
     def on_unmount(self) -> None:
         self._stop_hands()

@@ -31,12 +31,21 @@ def set_light(env, which_color, which_status):
     return which_color
 
 
+MOVE_STEP_RAD = 0.01    # max joint change per interpolation step
+MOVE_STEP_MS = 30       # one step per ServoJ period (ServoJ t=0.03 s) -> ~0.33 rad/s
+
+
 def _move_to(env, target):
+    """Interpolate to target at a fixed pace. The dual-arm build had no explicit pacing: each
+    step commanded two arms (+ two grippers), which slowed it down enough. With one arm the
+    steps went out twice as fast and ServoJ jumped, so pace every step explicitly."""
     curr_joints = env.get_obs()["joint_positions"]
-    max_delta = (np.abs(curr_joints - target)).max()
-    steps = min(int(max_delta / 0.01), 100)
-    for jnt in np.linspace(curr_joints, target, steps):
+    max_delta = (np.abs(curr_joints[:GRIPPER] - target[:GRIPPER])).max()
+    steps = max(int(np.ceil(max_delta / MOVE_STEP_RAD)), 1)
+    for jnt in np.linspace(curr_joints, target, steps + 1)[1:]:
+        tic = time.time()
         env.step(jnt)
+        wait_period(MOVE_STEP_MS, tic)
 
 
 def robot_pose_init(env):

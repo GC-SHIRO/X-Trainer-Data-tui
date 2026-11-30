@@ -24,7 +24,7 @@ from textual.widgets import Footer, Header, RichLog, Static
 from dobot_control.collector import CollectorSession, Event
 from dobot_control.nodes import NodeProcess, is_local, port_in_use
 from dobot_control.preview import get_preview
-from dobot_control.settings import Settings, save_settings
+from dobot_control.settings import Settings, load_settings, save_settings
 from dobot_control.tui.calibration_screen import CalibrationScreen
 from dobot_control.tui.episodes_screen import EpisodesScreen
 from dobot_control.tui.settings_screen import SettingsScreen
@@ -465,7 +465,16 @@ class CollectorApp(App):
         if self.backend == "fake":
             from dobot_control.fake import fake_calibration_hooks
             hooks = fake_calibration_hooks()
-        self.push_screen(CalibrationScreen(hooks, allow_write=self.calibration_writes))
+        self.push_screen(CalibrationScreen(hooks, allow_write=self.calibration_writes),
+                         self._calibration_done)
+
+    def _calibration_done(self, _result=None) -> None:
+        """Calibration may have written [GELSIGHT] gel1/gel2: pick them up for the next connect
+        (other sections keep their command-line overrides)."""
+        try:
+            self.settings.gelsight = load_settings().gelsight
+        except Exception as e:
+            self.notify(f"重新读取 GelSight 配置失败：{e}", severity="error")
 
     def action_open_dir(self) -> None:
         s = self.session.snapshot() if self.session else None

@@ -28,8 +28,12 @@ class GelSightDevice:
 
     @property
     def serial(self) -> str:
-        """Last word of the name (the Mini's serial), used as the ini value."""
-        return self.name.split()[-1] if self.name.split() else self.path
+        """The Mini's serial, used as the ini value.
+
+        V4L2 card names are "<product>: <product>" cut to 31 chars, e.g.
+        "GelSight Mini R0B 2BNK-CE1Q: Ge", so take the last word before the first ':'."""
+        words = self.name.split(":")[0].split()
+        return words[-1] if words else self.path
 
 
 def _read(path: str) -> str:
