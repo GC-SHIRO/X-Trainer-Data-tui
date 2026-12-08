@@ -147,8 +147,9 @@ class ButtonMonitor:
     """
 
     def __init__(self, agent, on_new_episode: Callable[[], None], log: Callable[[str, str], None],
-                 sensor_protection: bool = False):
+                 sensor_protection: bool = False, allow_recording: bool = True):
         self._agent = agent
+        self._allow_recording = allow_recording
         self._on_new_episode = on_new_episode
         self._log = log
         self._sensor_protection = sensor_protection
@@ -181,6 +182,9 @@ class ButtonMonitor:
 
     # Programmatic equivalents of a B press (for keyboard / UI control).
     def request_recording(self, on: bool) -> bool:
+        if not self._allow_recording:
+            self._log("warn", "无相机模式不能录制")
+            return False
         with self.lock:
             servo_any = self.what_to_do[0, 1] or self.what_to_do[1, 1]
             if on and not self.what_to_do[0, 2] and servo_any:
@@ -225,6 +229,10 @@ class ButtonMonitor:
                                               f"{'开始同步' if self.what_to_do[i, 1] else '停止同步'}")
                 # button B (either hand): toggle recording while at least one hand servos
                 for i in range(2):
+                    if not self._allow_recording:
+                        if dev_keys[i, 1] == 1:
+                            self._log("warn", "无相机模式不能录制，B 键无效")
+                        continue
                     if dev_keys[i, 1] == -1:
                         start_press[i, 1] = 1
                     if dev_keys[i, 1] == 1:
@@ -246,10 +254,13 @@ class ButtonMonitor:
 
 # --------------------------------------------------------------------------- session
 class CollectorSession:
-    def __init__(self, settings: Settings, backend: str = "real"):
+    def __init__(self, settings: Settings, backend: str = "real", cameras: bool = True):
         assert backend in ("real", "fake")
         self.settings = settings
         self.backend = backend
+        # cameras=False: teleoperation only, the RealSense cameras stay free for another program
+        # (e.g. a planner watching the operator); recording is disabled since there are no images
+        self.use_cameras = cameras
         self.state = CollectorState(save_dir=self._save_dir())
         self.events: Deque[Event] = collections.deque(maxlen=500)
         self._listeners: List[Callable[[Event], None]] = []
@@ -328,6 +339,8 @@ class CollectorSession:
             from dobot_control.agents.agent import BimanualAgent
             from dobot_control.fake import build_fake_backend
             cams, hands, robot_client = build_fake_backend()
+            if not self.use_cameras:
+                cams = []
             self._raw_cameras = cams
             self.fake_hands = hands
             self.agent = BimanualAgent(hands[0], hands[1])
@@ -340,10 +353,13 @@ class CollectorSession:
             from dobot_control.robots.controller_info import firmware_error, get_robot_type
             from dobot_control.robots.robot_node import ZMQClientRobot
 
-            camera_ids = load_ini_data_camera()
-            self.log("info", "正在打开相机...")
-            for key, flip in (("top", True), ("left", False), ("right", True)):
-                self._raw_cameras.append(RealSenseCamera(flip=flip, device_id=camera_ids[key]))
+            if self.use_cameras:
+                camera_ids = load_ini_data_camera()
+                self.log("info", "正在打开相机...")
+                for key, flip in (("top", True), ("left", False), ("right", True)):
+                    self._raw_cameras.append(RealSenseCamera(flip=flip, device_id=camera_ids[key]))
+            else:
+                self.log("warn", "无相机模式：不打开相机，不能录制")
             cams = self._raw_cameras
             self.log("info", "正在打开主臂...")
             _, hands_dict = load_ini_data_hands()
@@ -376,7 +392,7 @@ class CollectorSession:
         robot_pose_init(self.env)
         self._set(robot_type=robot_type, light="dark")
 
-        self.buttons = ButtonMonitor(self.agent, self._new_episode, self.log)
+        self.buttons = ButtonMonitor(self.agent, self._new_episode, self.log, allow_recording=self.use_cameras)
         self.buttons.start()
 
     def start(self) -> None:

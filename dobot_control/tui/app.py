@@ -89,10 +89,12 @@ class CollectorApp(App):
         ("5", "fake_press(0, 1, 0.1)", "B"),
     ]
 
-    def __init__(self, settings: Settings, backend: str = "real", auto_connect: bool = False):
+    def __init__(self, settings: Settings, backend: str = "real", auto_connect: bool = False,
+                 cameras: bool = True):
         super().__init__()
         self.settings = settings
         self.backend = backend
+        self.cameras = cameras  # False: teleoperation only, cameras left to another program, no recording
         self.auto_connect = auto_connect
         # the fake backend never writes calibration results unless a test turns this on
         self.calibration_writes = backend != "fake"
@@ -140,7 +142,8 @@ class CollectorApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.sub_title = "数据采集" + ("  [模拟硬件]" if self.backend == "fake" else "")
+        self.sub_title = ("数据采集" + ("  [模拟硬件]" if self.backend == "fake" else "")
+                          + ("" if self.cameras else "  [无相机：只遥操作，不录制]"))
         self._write_log(Event(time.time(), "info",
                               "按 c 连接。" + ("" if self.backend == "fake" else
                                                 ("连接时会自动启动从臂服务（launch_nodes）。"
@@ -236,7 +239,7 @@ class CollectorApp(App):
 
     def _begin_session(self) -> None:
         old = self.session
-        self.session = CollectorSession(self.settings, backend=self.backend)
+        self.session = CollectorSession(self.settings, backend=self.backend, cameras=self.cameras)
         self.session.add_listener(self._events.put)
         self._connect_worker(self.session, self.node, old)
 
@@ -331,7 +334,7 @@ class CollectorApp(App):
     def _sync_preview(self, phase: str) -> None:
         if phase == "running" and self.session is not self._auto_previewed:
             self._auto_previewed = self.session
-            if self.session.settings.collect.show_img:
+            if self.session.settings.collect.show_img and self.cameras:
                 self._show_preview()
         if self._preview_owner is not None and (self._preview_owner is not self.session or phase != "running"):
             self._hide_preview()
@@ -340,6 +343,9 @@ class CollectorApp(App):
         s = self.session
         if not s or s.state.phase != "running":
             self.notify("请先连接（c）", severity="warning")
+            return
+        if not s.cameras:
+            self.notify("无相机模式，没有画面", severity="warning")
             return
         try:
             get_preview().show(s.latest_images, on_close=self._preview_closed)
