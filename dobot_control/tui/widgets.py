@@ -29,8 +29,8 @@ class ConfirmScreen(ModalScreen):
         with Vertical():
             yield Static(self._message)
             with Horizontal():
-                yield Button(self._yes, id="yes", variant="warning")
-                yield Button(self._no, id="no")
+                yield Button(self.app.tr(self._yes), id="yes", variant="warning")
+                yield Button(self.app.tr(self._no), id="no")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "yes")

@@ -62,6 +62,10 @@ python experiments/run_tui.py            # 按 c 连接；--connect 启动即连
 python experiments/run_tui.py --fake     # 无硬件：数字键 1-3 模拟主臂按键
 ```
 
+在 TUI 主界面按 **`F2`** 即时切换中文和英文。首次启动默认中文，之后自动记住上次选择（`$XDG_CONFIG_HOME/xtrainer-tui/language`，默认 `~/.config/xtrainer-tui/language`）。切换语言不会重启采集会话。
+
+Press **`F2`** on the dashboard to switch between Chinese and English. The TUI remembers your choice across restarts.
+
 TUI 按 `c` 连接时，如果本机还没有从臂服务在运行，会自动在后台启动 `launch_nodes.py`，等它连上从臂并就绪（最长 60 秒）后再开始采集；它的输出显示在事件日志里（去掉了空闲时每毫秒一行的超时打印）。按 `n` 可以单独启动/关闭从臂服务（会话运行时不能关闭），退出 TUI 时一并关闭。如果已经在别的终端手动运行了 `launch_nodes.py`，TUI 会识别为"外部启动"并直接使用，不会重复启动，退出时也不会关闭它。设置里的 `[NETWORK] auto_start_node = False` 可以关掉自动启动；`zmq_host` 不是本机地址时也不会自动启动。
 
 从臂服务如果中途退出，控制循环在 10 秒无响应后报错停止，不会再像原来那样一直卡住。

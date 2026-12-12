@@ -12,6 +12,7 @@ import datetime
 import os
 import queue
 import time
+from collections import deque
 from typing import Optional
 
 from rich.text import Text
@@ -27,6 +28,7 @@ from dobot_control.preview import get_preview
 from dobot_control.settings import Settings, load_settings, save_settings
 from dobot_control.tui.calibration_screen import CalibrationScreen
 from dobot_control.tui.episodes_screen import EpisodesScreen
+from dobot_control.tui.i18n import Translator
 from dobot_control.tui.settings_screen import SettingsScreen
 
 PHASE_STYLE = {
@@ -49,11 +51,7 @@ def _flag(on: bool, yes: str, no: str, style: str) -> Text:
 
 
 class Panel(Static):
-    """A bordered Static whose title is set from CSS / constructor."""
-
-    def __init__(self, title: str, **kw):
-        super().__init__(**kw)
-        self.border_title = title
+    """A bordered dashboard panel."""
 
 
 class CollectorApp(App):
@@ -74,6 +72,7 @@ class CollectorApp(App):
     """
 
     BINDINGS = [
+        Binding("f2", "toggle_language", "English"),
         Binding("c", "connect", "连接"),
         Binding("r", "restart_all", "重启服务"),
         Binding("s", "stop_session", "停止"),
@@ -93,6 +92,8 @@ class CollectorApp(App):
 
     def __init__(self, settings: Settings, backend: str = "real", auto_connect: bool = False):
         super().__init__()
+        self.tr = Translator()
+        self._history = deque(maxlen=2000)
         self.settings = settings
         self.backend = backend
         self.auto_connect = auto_connect
@@ -112,7 +113,7 @@ class CollectorApp(App):
                 self.bind(key, action, description=desc)
 
     MAIN_ACTIONS = {"connect", "restart_all", "stop_session", "settings", "episodes", "calibrate",
-                    "toggle_node",
+                    "toggle_node", "toggle_language",
                     "open_dir", "quit_app", "fake_press", "toggle_preview"}
 
     def _on_main_screen(self) -> bool:
@@ -129,34 +130,55 @@ class CollectorApp(App):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Vertical(id="top"):
-            yield Panel("会话", id="status")
+            yield Panel(id="status")
             with Horizontal(id="hands"):
-                yield Panel("主臂（左）", id="hand", classes="hand")
-                yield Panel("录制", id="recording")
-            yield Panel("频率", id="rates")
-        log = RichLog(id="log", wrap=True, markup=False, max_lines=2000)
-        log.border_title = "事件"
-        yield log
+                yield Panel(id="hand", classes="hand")
+                yield Panel(id="recording")
+            yield Panel(id="rates")
+        yield RichLog(id="log", wrap=True, markup=False, max_lines=2000)
         yield Footer()
 
-    def on_mount(self) -> None:
-        self.sub_title = "数据采集" + ("  [模拟硬件]" if self.backend == "fake" else "")
-        self._write_log(Event(time.time(), "info",
-                              "按 c 连接。" + ("" if self.backend == "fake" else
-                                                ("连接时会自动启动从臂服务（launch_nodes）。"
-                                                 if self.settings.network.auto_start_node else
-                                                 "按 n 启动从臂服务，或在另一个终端运行 launch_nodes.py。"))))
+    def _apply_language(self) -> None:
+        self.title = self.tr(self.TITLE)
+        self.sub_title = self.tr(self.SUB_TITLE) + (self.tr("  [模拟硬件]") if self.backend == "fake" else "")
+        for panel, label in (("status", "会话"), ("hand", "主臂（左）"), ("recording", "录制"),
+                             ("rates", "频率"), ("log", "事件")):
+            self.query_one(f"#{panel}").border_title = self.tr(label)
+        self.tr.localize_bindings(self)
+        self.query_one("#log", RichLog).clear()
+        for event in self._history:
+            self._render_event(event)
         self.refresh_view()
+
+    def action_toggle_language(self) -> None:
+        self.tr.toggle()
+        self._apply_language()
+        try:
+            self.tr.save()
+        except OSError as e:
+            self.notify(self.tr("语言偏好保存失败：{}", e), severity="warning")
+
+    def on_mount(self) -> None:
+        self._apply_language()
+        self._write_log(Event(time.time(), "info", "按 c 连接。"))
+        if self.backend != "fake":
+            hint = ("连接时会自动启动从臂服务（launch_nodes）。" if self.settings.network.auto_start_node else
+                    "按 n 启动从臂服务，或在另一个终端运行 launch_nodes.py。")
+            self._write_log(Event(time.time(), "info", hint))
         self.set_interval(0.1, self.refresh_view)
         if self.auto_connect:
             self.action_connect()
 
     # ------------------------------------------------------------------ rendering
     def _write_log(self, ev: Event) -> None:
+        self._history.append(ev)
+        self._render_event(ev)
+
+    def _render_event(self, ev: Event) -> None:
         ts = datetime.datetime.fromtimestamp(ev.time).strftime("%H:%M:%S")
         line = Text(f"{ts} ", style="grey50")
-        line.append(f"{LEVEL_ZH.get(ev.level, ev.level)} ", style=LEVEL_STYLE.get(ev.level, "white"))
-        line.append(ev.message, style=LEVEL_STYLE.get(ev.level, "white"))
+        line.append(self.tr(LEVEL_ZH.get(ev.level, ev.level)) + " ", style=LEVEL_STYLE.get(ev.level, "white"))
+        line.append(self.tr.message(ev.message), style=LEVEL_STYLE.get(ev.level, "white"))
         self.query_one("#log", RichLog).write(line)
 
     def refresh_view(self) -> None:
@@ -177,43 +199,42 @@ class CollectorApp(App):
                                                                  "collect_data")
 
         status = Text()
-        status.append(f" {label} ", style=style)
-        backend = "模拟硬件" if self.backend == "fake" else "真机"
-        status.append(f"  后端：{backend}   机型：{(s and s.robot_type) or '-'}   "
-                      f"项目：{c.project_name}\n")
-        status.append(f"保存目录：{save_dir}", style="grey70")
+        status.append(f" {self.tr(label)} ", style=style)
+        backend = self.tr("模拟硬件") if self.backend == "fake" else self.tr("真机")
+        status.append(self.tr("  后端：{}   机型：{}   项目：{}\n", backend, (s and s.robot_type) or "-", c.project_name))
+        status.append(self.tr("保存目录：{}", save_dir), style="grey70")
         node_text, node_style = self._node_status()
-        status.append("\n从臂服务：")
+        status.append(self.tr("\n从臂服务："))
         status.append(node_text, style=node_style)
         if s and s.error:
-            status.append(f"\n错误：{s.error}", style="bold red")
+            status.append(self.tr("\n错误：{}", self.tr.message(s.error)), style="bold red")
             if phase == "error":
-                status.append("   按 r 重启全部服务", style="bold yellow")
+                status.append(self.tr("   按 r 重启全部服务"), style="bold yellow")
         self.query_one("#status", Panel).update(status)
 
         t = Text()
-        t.append("锁定 ")
-        t.append_text(_flag(bool(s and s.unlocked), "已解锁", "已锁定", "bold black on yellow"))
-        t.append("\n同步 ")
-        t.append_text(_flag(bool(s and s.servo), "同步中", "未同步", "bold black on green"))
+        t.append(self.tr("锁定 "))
+        t.append_text(_flag(bool(s and s.unlocked), self.tr("已解锁"), self.tr("已锁定"), "bold black on yellow"))
+        t.append(self.tr("\n同步 "))
+        t.append_text(_flag(bool(s and s.servo), self.tr("同步中"), self.tr("未同步"), "bold black on green"))
         self.query_one("#hand", Panel).update(t)
 
         t = Text()
         recording = bool(s and s.recording)
-        t.append_text(_flag(recording, "● 录制中", "未录制", "bold white on red"))
+        t.append_text(_flag(recording, self.tr("● 录制中"), self.tr("未录制"), "bold white on red"))
         light = s.light if s else "dark"
-        t.append("   指示灯：")
-        t.append(f"■ {LIGHT_ZH.get(light, light)}", style=LIGHT_STYLE.get(light, "white"))
-        t.append(f"\nepisode：{(s and s.episode) or '-'}   帧数：{s.frames if s else 0}"
-                 f"\n本次会话已录：{s.episodes_recorded if s else 0} 条")
+        t.append(self.tr("   指示灯："))
+        t.append(f"■ {self.tr(LIGHT_ZH.get(light, light))}", style=LIGHT_STYLE.get(light, "white"))
+        t.append(self.tr("\nepisode：{}   帧数：{}\n本次会话已录：{} 条", (s and s.episode) or "-",
+                         s.frames if s else 0, s.episodes_recorded if s else 0))
         self.query_one("#recording", Panel).update(t)
 
         t = Text()
         hz = s.loop_hz if s else 0.0
-        t.append(f"控制循环：{hz:6.1f} Hz\n")
+        t.append(self.tr("控制循环：{:6.1f} Hz\n", hz))
         names = s.camera_names if s and s.camera_names else self._planned_streams()
         fps = s.camera_fps if s and s.camera_fps else (0.0,) * len(names)
-        t.append("相机：    ")
+        t.append(self.tr("相机：    "))
         for name, f in zip(names, fps):
             ok = 20 if not name.startswith("gel") else 15   # GelSight Mini runs at ~25 fps
             t.append(f"{name} ")
@@ -221,7 +242,7 @@ class CollectorApp(App):
             t.append("  ")
         t.append("fps")
         if not any(n.startswith("gel") for n in names):
-            t.append("   GelSight 未启用", style="grey50")
+            t.append(self.tr("   GelSight 未启用"), style="grey50")
         self.query_one("#rates", Panel).update(t)
 
     def _planned_streams(self):
@@ -233,7 +254,7 @@ class CollectorApp(App):
     # ------------------------------------------------------------------ actions
     def action_connect(self) -> None:
         if self.session and self.session.state.phase in ("connecting", "ready", "running"):
-            self.notify("会话已在运行", severity="warning")
+            self.notify(self.tr("会话已在运行"), severity="warning")
             return
         net = self.settings.network
         if (self.backend == "real" and net.auto_start_node and is_local(net.zmq_host)
@@ -272,12 +293,12 @@ class CollectorApp(App):
     def action_restart_all(self) -> None:
         """Stop the session, restart the robot server with its alarms cleared, reconnect."""
         if self._restarting:
-            self.notify("正在重启，请稍候", severity="warning")
+            self.notify(self.tr("正在重启，请稍候"), severity="warning")
             return
         s = self.session
         if s and s.state.recording and time.time() - self._restart_armed > 3:
             self._restart_armed = time.time()
-            self.notify("正在录制，再按一次 r 停止录制并重启全部服务", severity="warning")
+            self.notify(self.tr("正在录制，再按一次 r 停止录制并重启全部服务"), severity="warning")
             return
         self._restarting = True
         self._hide_preview()
@@ -327,11 +348,11 @@ class CollectorApp(App):
         try:
             save_settings(new)
         except Exception as e:
-            self.notify(f"写入 ini 失败：{e}", severity="error")
+            self.notify(self.tr("写入 ini 失败：{}", e), severity="error")
             return
         self.settings = new  # a running session keeps its own settings object
         active = self.session and self.session.state.phase in ("connecting", "ready", "running")
-        self.notify("设置已保存" + ("，下次连接时生效" if active else ""))
+        self.notify(self.tr("设置已保存") + (self.tr("，下次连接时生效") if active else ""))
         self._events.put(Event(time.time(), "info", "设置已写入 ini"))
 
     # ------------------------------------------------------------------ camera window
@@ -346,12 +367,12 @@ class CollectorApp(App):
     def _show_preview(self) -> None:
         s = self.session
         if not s or s.state.phase != "running":
-            self.notify("请先连接（c）", severity="warning")
+            self.notify(self.tr("请先连接（c）"), severity="warning")
             return
         try:
             get_preview().show(s.latest_images, on_close=self._preview_closed)
         except RuntimeError as e:
-            self.notify(f"无法打开相机窗口：{e}", severity="warning")
+            self.notify(self.tr("无法打开相机窗口：{}", self.tr.message(str(e))), severity="warning")
             return
         self._preview_owner = s
         self._events.put(Event(time.time(), "info", "相机窗口已打开（按 v 关闭）"))
@@ -381,21 +402,21 @@ class CollectorApp(App):
     def _node_status(self):
         n, net = self.node, self.settings.network
         if n and n.state == "running":
-            return f"运行中（本界面启动，pid {n.pid}）", "green"
+            return self.tr("运行中（本界面启动，pid {}）", n.pid), "green"
         if n and n.state == "starting":
-            return "启动中...", "yellow"
+            return self.tr("启动中..."), "yellow"
         if not is_local(net.zmq_host):
-            return f"远程 {net.zmq_host}:{net.zmq_port}（需在那台机器上启动）", "grey70"
+            return self.tr("远程 {}:{}（需在那台机器上启动）", net.zmq_host, net.zmq_port), "grey70"
         now = time.time()
         if now - self._external_node[0] > 2.0:
             self._external_node = (now, port_in_use(net.zmq_host, net.zmq_port))
         if self._external_node[1]:
-            return f"运行中（外部启动，端口 {net.zmq_port}）", "green"
+            return self.tr("运行中（外部启动，端口 {}）", net.zmq_port), "green"
         if n and n.state == "exited":
-            return f"已退出（代码 {n.returncode}），按 n 重新启动", "red"
+            return self.tr("已退出（代码 {}），按 n 重新启动", n.returncode), "red"
         if self.backend == "fake":
-            return "未启动（模拟硬件不需要）", "grey50"
-        return ("未启动（连接时自动启动）" if net.auto_start_node else "未启动（按 n 启动）"), "grey50"
+            return self.tr("未启动（模拟硬件不需要）"), "grey50"
+        return (self.tr("未启动（连接时自动启动）") if net.auto_start_node else self.tr("未启动（按 n 启动）")), "grey50"
 
     def _start_node(self, clear_error: bool = False) -> None:
         net = self.settings.network
@@ -404,7 +425,7 @@ class CollectorApp(App):
         try:
             self.node.start()
         except OSError as e:
-            self.notify(f"无法启动从臂服务：{e}", severity="error")
+            self.notify(self.tr("无法启动从臂服务：{}", e), severity="error")
         self._external_node = (0.0, False)
 
     def ensure_robot_server(self) -> Optional[NodeProcess]:
@@ -416,7 +437,7 @@ class CollectorApp(App):
         if port_in_use(net.zmq_host, net.zmq_port):
             return None
         if not is_local(net.zmq_host):
-            raise RuntimeError(f"远程从臂服务 {net.zmq_host}:{net.zmq_port} 未运行")
+            raise RuntimeError(self.tr("远程从臂服务 {}:{} 未运行", net.zmq_host, net.zmq_port))
         self._start_node()
         return self.node
 
@@ -424,15 +445,15 @@ class CollectorApp(App):
         net = self.settings.network
         if self.node and self.node.alive:
             if self._session_active():
-                self.notify("请先停止会话（s），再关闭从臂服务", severity="warning")
+                self.notify(self.tr("请先停止会话（s），再关闭从臂服务"), severity="warning")
                 return
             self._stop_node_worker(self.node)
             return
         if not is_local(net.zmq_host):
-            self.notify(f"从臂服务地址是 {net.zmq_host}，需要在那台机器上启动", severity="warning")
+            self.notify(self.tr("从臂服务地址是 {}，需要在那台机器上启动", net.zmq_host), severity="warning")
             return
         if port_in_use(net.zmq_host, net.zmq_port):
-            self.notify(f"端口 {net.zmq_port} 上已有从臂服务在运行（外部启动）", severity="warning")
+            self.notify(self.tr("端口 {} 上已有从臂服务在运行（外部启动）", net.zmq_port), severity="warning")
             return
         self._start_node()
 
@@ -458,7 +479,7 @@ class CollectorApp(App):
 
     def action_calibrate(self) -> None:
         if self._session_active():
-            self.notify("请先停止会话（s）：标定需要占用主臂、相机和 GelSight",
+            self.notify(self.tr("请先停止会话（s）：标定需要占用主臂、相机和 GelSight"),
                         severity="warning")
             return
         hooks = None
@@ -474,7 +495,7 @@ class CollectorApp(App):
         try:
             self.settings.gelsight = load_settings().gelsight
         except Exception as e:
-            self.notify(f"重新读取 GelSight 配置失败：{e}", severity="error")
+            self.notify(self.tr("重新读取 GelSight 配置失败：{}", e), severity="error")
 
     def action_open_dir(self) -> None:
         s = self.session.snapshot() if self.session else None
@@ -485,7 +506,7 @@ class CollectorApp(App):
         s = self.session
         if s and s.state.recording and time.time() - self._quit_armed > 3:
             self._quit_armed = time.time()
-            self.notify("正在录制，再按一次 q 停止并退出", severity="warning")
+            self.notify(self.tr("正在录制，再按一次 q 停止并退出"), severity="warning")
             return
         self._hide_preview()
         if s:

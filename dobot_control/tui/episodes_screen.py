@@ -50,19 +50,20 @@ class EpisodesScreen(Screen):
         if self.project not in projects:
             projects = sorted(projects + [self.project])
         with Horizontal(id="bar"):
-            yield Label("项目")
+            yield Label(self.app.tr("项目"))
             yield Select([(p, p) for p in projects], value=self.project, allow_blank=False, id="project")
             yield Static("", id="summary")
         table = DataTable(id="table", cursor_type="row", zebra_stripes=True)
-        table.add_columns("Episode", "开始时间", "帧数", "大小", "状态")
+        table.add_columns("Episode", self.app.tr("开始时间"), self.app.tr("帧数"), self.app.tr("大小"), self.app.tr("状态"))
         yield table
         detail = Static("", id="detail")
-        detail.border_title = "详情"
+        detail.border_title = self.app.tr("详情")
         yield detail
         yield Footer()
 
     def on_mount(self) -> None:
-        self.sub_title = "数据管理"
+        self.app.tr.localize_bindings(self)
+        self.sub_title = self.app.tr("数据管理")
         self.query_one("#table", DataTable).focus()
         self.action_reload()
 
@@ -73,7 +74,7 @@ class EpisodesScreen(Screen):
 
     # ------------------------------------------------------------------ loading
     def action_reload(self) -> None:
-        self.query_one("#summary", Static).update(f"正在扫描 {self.save_dir} ...")
+        self.query_one("#summary", Static).update(self.app.tr("正在扫描 {} ...", self.save_dir))
         self._load(self.save_dir)
 
     @work(thread=True, exclusive=True, group="scan")
@@ -90,21 +91,22 @@ class EpisodesScreen(Screen):
         for ep in eps:
             table.add_row(*self._cells(ep), key=ep.path)
         n_bad = sum(not e.ok for e in eps)
-        summary = (f"共 {len(eps)} 条，{sum(e.frames for e in eps)} 帧，"
-                   f"{human_size(sum(e.size_bytes for e in eps))}")
+        summary = self.app.tr("共 {} 条，{} 帧，{}", len(eps), sum(e.frames for e in eps),
+                              human_size(sum(e.size_bytes for e in eps)))
         if n_bad:
-            summary += f"，{n_bad} 条有问题"
+            summary += self.app.tr("，{} 条有问题", n_bad)
         self.query_one("#summary", Static).update(summary + f"   {save_dir}")
         self._update_detail()
 
     def _cells(self, ep: EpisodeInfo):
         started = ep.start_time.strftime("%Y-%m-%d %H:%M:%S") if ep.start_time else "-"
         if ep.issues:
-            status = Text(ep.issues[0] + (f"（另有 {len(ep.issues) - 1} 项）" if len(ep.issues) > 1 else ""), style="red")
+            more = self.app.tr("（另有 {} 项）", len(ep.issues) - 1) if len(ep.issues) > 1 else ""
+            status = Text(self.app.tr.message(ep.issues[0]) + more, style="red")
         elif ep.verified:
-            status = Text("正常（已深度检查）", style="green")
+            status = Text(self.app.tr("正常（已深度检查）"), style="green")
         else:
-            status = Text("正常", style="green")
+            status = Text(self.app.tr("正常"), style="green")
         return ep.name, started, str(ep.frames), human_size(ep.size_bytes), status
 
     def _selected(self) -> Optional[EpisodeInfo]:
@@ -119,14 +121,14 @@ class EpisodesScreen(Screen):
     def _update_detail(self) -> None:
         ep = self._selected()
         if ep is None:
-            self.query_one("#detail", Static).update("没有 episode" if not self.episodes else "")
+            self.query_one("#detail", Static).update(self.app.tr("没有 episode") if not self.episodes else "")
             return
         t = Text(f"{ep.path}\n")
         t.append("  ".join(f"{k}: {v}" for k, v in ep.counts.items()))
         if ep.first_idx is not None:
-            t.append(f"   帧号 {ep.first_idx}..{ep.last_idx}")
+            t.append(self.app.tr("   帧号 {}..{}", ep.first_idx, ep.last_idx))
         for issue in ep.issues:
-            t.append(f"\n- {issue}", style="red")
+            t.append(f"\n- {self.app.tr.message(issue)}", style="red")
         self.query_one("#detail", Static).update(t)
 
     def _replace(self, ep: EpisodeInfo) -> None:
@@ -139,14 +141,15 @@ class EpisodesScreen(Screen):
     def action_verify(self) -> None:
         ep = self._selected()
         if ep:
-            self.notify(f"正在检查 {ep.name} ...")
+            self.notify(self.app.tr("正在检查 {} ...", ep.name))
             self._verify(ep)
 
     @work(thread=True, group="verify")
     def _verify(self, ep: EpisodeInfo) -> None:
         verify_episode(ep)
         self.app.call_from_thread(self._replace, ep)
-        self.app.call_from_thread(self.notify, f"{ep.name}：" + ("正常" if ep.verified else "发现问题"),
+        result = self.app.tr("正常" if ep.verified else "发现问题")
+        self.app.call_from_thread(self.notify, f"{ep.name}: {result}",
                                   severity="information" if ep.verified else "error")
 
     def action_discard(self) -> None:
@@ -155,7 +158,7 @@ class EpisodesScreen(Screen):
             return
         busy = self._busy_episode()
         if busy and os.path.normpath(busy) == os.path.normpath(ep.path):
-            self.notify("这条 episode 正在录制", severity="error")
+            self.notify(self.app.tr("这条 episode 正在录制"), severity="error")
             return
         trash = trash_dir_for(self.save_dir)
 
@@ -165,11 +168,10 @@ class EpisodesScreen(Screen):
             try:
                 dest = trash_episode(ep, trash)
             except Exception as e:
-                self.notify(f"移动失败：{e}", severity="error")
+                self.notify(self.app.tr("移动失败：{}", e), severity="error")
                 return
-            self.notify(f"已移到 {dest}")
+            self.notify(self.app.tr("已移到 {}", dest))
             self.action_reload()
 
         self.app.push_screen(ConfirmScreen(
-            f"把 episode {ep.name}（{ep.frames} 帧）移到\n{trash}？\n\n"
-            "不会真正删除，把文件夹移回 collect_data 即可恢复。"), done)
+            self.app.tr("把 episode {}（{} 帧）移到\n{}？\n\n不会真正删除，把文件夹移回 collect_data 即可恢复。", ep.name, ep.frames, trash)), done)

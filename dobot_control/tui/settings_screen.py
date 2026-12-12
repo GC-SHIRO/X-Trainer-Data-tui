@@ -58,21 +58,21 @@ class SettingsScreen(ModalScreen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            note = ("会话正在运行：现在保存，下次连接时生效。"
-                    if self._session_active else "保存到 scripts/dobot_config/dobot_settings.ini")
+            note = (self.app.tr("会话正在运行：现在保存，下次连接时生效。")
+                    if self._session_active else self.app.tr("保存到 scripts/dobot_config/dobot_settings.ini"))
             yield Static(note, id="note")
             with TabbedContent():
                 for sec, title in SECTIONS:
-                    with TabPane(title, id=f"tab-{sec}"):
+                    with TabPane(self.app.tr(title), id=f"tab-{sec}"):
                         with VerticalScroll():
                             obj = getattr(self._settings, sec)
                             for f in fields(obj):
                                 yield self._row(sec, f.name, getattr(obj, f.name))
             yield Static("", id="errors")
             with Horizontal(id="buttons"):
-                yield Button("保存", id="save", variant="primary")
-                yield Button("取消", id="cancel")
-                yield Button("恢复本页默认值", id="defaults")
+                yield Button(self.app.tr("保存"), id="save", variant="primary")
+                yield Button(self.app.tr("取消"), id="cancel")
+                yield Button(self.app.tr("恢复本页默认值"), id="defaults")
 
     def _row(self, sec: str, name: str, value) -> Horizontal:
         wid = self._wid(sec, name)
@@ -83,9 +83,9 @@ class SettingsScreen(ModalScreen):
         else:
             placeholder = self._default_save_root if (sec, name) == ("collect", "save_root") else ""
             widget = Input(value=format_field(value), placeholder=placeholder, id=wid)
-        help_text = Text(FIELD_HELP.get((sec, name), ""))
+        help_text = Text(self.app.tr(FIELD_HELP.get((sec, name), "")))
         help_text.append(f"  [{name}]", style="dim")
-        return Horizontal(Label(FIELD_LABEL.get((sec, name), name), classes="name"), widget,
+        return Horizontal(Label(self.app.tr(FIELD_LABEL.get((sec, name), name)), classes="name"), widget,
                           Label(help_text, classes="help"),
                           classes="row", id=f"row-{sec}-{name}")
 
@@ -113,7 +113,7 @@ class SettingsScreen(ModalScreen):
                 try:
                     setattr(obj, f.name, parse_field(sec, f.name, w.value))
                 except ValueError as e:
-                    errors[(sec, f.name)] = str(e) or "取值无效"
+                    errors[(sec, f.name)] = str(e) or self.app.tr("取值无效")
         if not errors:
             for sec, name, msg in validate(new):
                 errors[(sec, name)] = msg
@@ -137,12 +137,13 @@ class SettingsScreen(ModalScreen):
         defaults = getattr(Settings(), sec)
         for f in fields(defaults):
             self._set_widget(sec, f.name, getattr(defaults, f.name))
-        self.notify(f"{dict(SECTIONS)[sec]}：已恢复默认值（尚未保存）")
+        self.notify(self.app.tr("{}：已恢复默认值（尚未保存）", self.app.tr(dict(SECTIONS)[sec])))
 
     def action_save(self) -> None:
         new, errors = self.collect_form()
         self.query_one("#errors", Static).update(
-            "\n".join(f"{FIELD_LABEL.get((sec, name), name)}（{name}）：{msg}"
+            "\n".join(self.app.tr("{}（{}）：{}", self.app.tr(FIELD_LABEL.get((sec, name), name)),
+                                  name, self.app.tr.message(msg))
                       for (sec, name), msg in errors.items()))
         if errors:
             self.query_one(TabbedContent).active = f"tab-{next(iter(errors))[0]}"
