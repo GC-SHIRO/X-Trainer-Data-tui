@@ -72,7 +72,8 @@ class CollectorApp(App):
     """
 
     BINDINGS = [
-        Binding("f2", "toggle_language", "English"),
+        Binding("i", "toggle_language", "English"),
+        Binding("f2", "toggle_language", "English", show=False),
         Binding("c", "connect", "连接"),
         Binding("r", "restart_all", "重启服务"),
         Binding("s", "stop_session", "停止"),
