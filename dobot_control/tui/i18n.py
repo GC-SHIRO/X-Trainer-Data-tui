@@ -56,6 +56,13 @@ class Translator:
 
 
 EN = {
+    # Back to the start pose (key n)
+    "回初始位": "Reset pose",
+    "从臂将回到初始位（-90,0,-90,0,90,90 度）。\n请确认从臂周围没有人和障碍物。":
+        "The follower will move to the start pose (-90,0,-90,0,90,90 deg).\nMake sure no one and nothing is near the arm.",
+    "请先停止录制，再回初始位": "Stop recording before resetting the pose",
+    "请先长按 A 停止同步，再回初始位": "Long-press A to stop servoing before resetting the pose",
+    "同步或录制中，已取消回初始位": "Servoing or recording: pose reset cancelled",
     # Dashboard and keyboard shortcuts
     "Dobot X-Trainer 单臂 + GelSight": "Dobot X-Trainer Single Arm + GelSight",
     "数据采集": "Data collection",
@@ -124,10 +131,10 @@ EN = {
     "启动中...": "Starting...",
     "远程 {}:{}（需在那台机器上启动）": "Remote {}:{} (start on that host)",
     "运行中（外部启动，端口 {}）": "Running (external, port {})",
-    "已退出（代码 {}），按 n 重新启动": "Exited (code {}). Press n to restart.",
+    "已退出（代码 {}），按 Shift+N 重新启动": "Exited (code {}). Press Shift+N to restart.",
     "未启动（模拟硬件不需要）": "Off (not needed in simulation)",
     "未启动（连接时自动启动）": "Off (starts on connect)",
-    "未启动（按 n 启动）": "Off (press n to start)",
+    "未启动（按 Shift+N 启动）": "Off (press Shift+N to start)",
     "无法启动从臂服务：{}": "Could not start follower server: {}",
     "远程从臂服务 {}:{} 未运行": "Remote follower server {}:{} is not running",
     "请先停止会话（s），再关闭从臂服务": "Stop the session (s) before shutting down the follower server.",
@@ -275,7 +282,7 @@ EN = {
     # Session events and errors shared with the CLI
     "按 c 连接。": "Press c to connect.",
     "连接时会自动启动从臂服务（launch_nodes）。": "The follower server (launch_nodes) starts on connect.",
-    "按 n 启动从臂服务，或在另一个终端运行 launch_nodes.py。": "Press n to start the follower server or run launch_nodes.py in another terminal.",
+    "按 Shift+N 启动从臂服务，或在另一个终端运行 launch_nodes.py。": "Press Shift+N to start the follower server or run launch_nodes.py in another terminal.",
     "等待从臂服务就绪（连接从臂、使能，最长 60 秒）...": "Waiting for the follower server to connect and enable the arm (up to 60 seconds)...",
     "重启全部服务：停止会话 → 重启从臂服务并清除报警 → 重新连接": "Restarting: stop session → restart follower server and clear alarms → reconnect",
     "从臂服务是外部启动的，TUI 无法重启它；如有报警，请在那个终端重启 launch_nodes": "Cannot restart an external follower server. If there are alarms, restart launch_nodes in its terminal.",

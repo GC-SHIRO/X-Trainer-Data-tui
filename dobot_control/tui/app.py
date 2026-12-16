@@ -30,6 +30,7 @@ from dobot_control.tui.calibration_screen import CalibrationScreen
 from dobot_control.tui.episodes_screen import EpisodesScreen
 from dobot_control.tui.i18n import Translator
 from dobot_control.tui.settings_screen import SettingsScreen
+from dobot_control.tui.widgets import ConfirmScreen
 
 PHASE_STYLE = {
     "idle": ("未连接", "bold white on grey30"),
@@ -77,7 +78,8 @@ class CollectorApp(App):
         Binding("c", "connect", "连接"),
         Binding("r", "restart_all", "重启服务"),
         Binding("s", "stop_session", "停止"),
-        Binding("n", "toggle_node", "从臂服务"),
+        Binding("n", "reset_pose", "回初始位"),
+        Binding("N", "toggle_node", "从臂服务", show=False),
         Binding("v", "toggle_preview", "相机窗口"),
         Binding("e", "settings", "设置"),
         Binding("l", "episodes", "数据管理"),
@@ -114,7 +116,7 @@ class CollectorApp(App):
                 self.bind(key, action, description=desc)
 
     MAIN_ACTIONS = {"connect", "restart_all", "stop_session", "settings", "episodes", "calibrate",
-                    "toggle_node", "toggle_language",
+                    "toggle_node", "reset_pose", "toggle_language",
                     "open_dir", "quit_app", "fake_press", "toggle_preview"}
 
     def _on_main_screen(self) -> bool:
@@ -164,7 +166,7 @@ class CollectorApp(App):
         self._write_log(Event(time.time(), "info", "按 c 连接。"))
         if self.backend != "fake":
             hint = ("连接时会自动启动从臂服务（launch_nodes）。" if self.settings.network.auto_start_node else
-                    "按 n 启动从臂服务，或在另一个终端运行 launch_nodes.py。")
+                    "按 Shift+N 启动从臂服务，或在另一个终端运行 launch_nodes.py。")
             self._write_log(Event(time.time(), "info", hint))
         self.set_interval(0.1, self.refresh_view)
         if self.auto_connect:
@@ -414,10 +416,10 @@ class CollectorApp(App):
         if self._external_node[1]:
             return self.tr("运行中（外部启动，端口 {}）", net.zmq_port), "green"
         if n and n.state == "exited":
-            return self.tr("已退出（代码 {}），按 n 重新启动", n.returncode), "red"
+            return self.tr("已退出（代码 {}），按 Shift+N 重新启动", n.returncode), "red"
         if self.backend == "fake":
             return self.tr("未启动（模拟硬件不需要）"), "grey50"
-        return (self.tr("未启动（连接时自动启动）") if net.auto_start_node else self.tr("未启动（按 n 启动）")), "grey50"
+        return (self.tr("未启动（连接时自动启动）") if net.auto_start_node else self.tr("未启动（按 Shift+N 启动）")), "grey50"
 
     def _start_node(self, clear_error: bool = False) -> None:
         net = self.settings.network
@@ -466,6 +468,20 @@ class CollectorApp(App):
 
     def _session_active(self) -> bool:
         return bool(self.session and self.session.state.phase in ("connecting", "ready", "running"))
+
+    def action_reset_pose(self) -> None:
+        """n: drive the follower back to the start pose (only connected and not servoing)."""
+        s = self.session
+        if not s or s.state.phase != "running":
+            self.notify(self.tr("请先连接（c）"), severity="warning")
+            return
+
+        def done(yes: bool) -> None:
+            if yes:
+                msg = s.request_home()
+                self.notify(self.tr(msg), severity="information" if msg.startswith("从臂正在") else "warning")
+
+        self.push_screen(ConfirmScreen(self.tr('从臂将回到初始位（-90,0,-90,0,90,90 度）。\n请确认从臂周围没有人和障碍物。')), done)
 
     def action_episodes(self) -> None:
         c = self.session.settings.collect if self._session_active() else self.settings.collect
