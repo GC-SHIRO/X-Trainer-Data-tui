@@ -19,7 +19,8 @@ python experiments/run_tui_screw.py --project-name Screw
 
 7. **p** opens the preset dialog:
    - *Save current pose* stores the follower's current J1–J6 under a name (same name overwrites) in `scripts/dobot_config/axis_presets.json`.
-   - *Move to selected* (servo and recording off, after a y/n confirmation) drives the follower slowly to the saved J1–J6 by joint interpolation and locks J1–J5 there. The leader's J6 must be within 0.6 rad of the preset J6 for the next servo start.
+   - *Move to selected* (axis locked first, then servo and recording off, after a y/n confirmation) drives the follower slowly to the saved J1–J6 by joint interpolation and locks J1–J5 there. The leader's J6 must be within 0.6 rad of the preset J6 for the next servo start.
+   - To go back to a preset after `n`, a reconnect or an unlock: long `A` → `a` (lock) → long `A` (stop) → `p` → move. The move is refused while unlocked: otherwise the next servo start lets J1–J5 follow the leader and the follower jumps.
    - *Delete selected* removes a preset.
    The file ships with `screw-2026-12-16`: the pose aligned and locked on 16 Dec (J1–J6 = -77.8, -39.7, -25.5, -26.8, 88.4, 91.6°).
 

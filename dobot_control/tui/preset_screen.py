@@ -28,11 +28,12 @@ class PresetScreen(ModalScreen):
     PresetScreen Button { margin-right: 1; }
     """
 
-    def __init__(self, connected: bool, can_move: bool,
+    def __init__(self, connected: bool, can_move: bool, locked: bool,
                  on_save: Callable[[str], str], on_move: Callable[[Preset], str]):
         super().__init__()
         self._connected = connected
         self._can_move = can_move
+        self._locked = locked
         self._on_save = on_save
         self._on_move = on_move
         self._presets: List[Preset] = []
@@ -55,11 +56,13 @@ class PresetScreen(ModalScreen):
         hint = ""
         if not self._connected:
             hint = "未连接：只能查看和删除。按 c 连接后才能保存或移动。"
+        elif not self._locked:
+            hint = "轴线未锁定：移动前必须先锁定（同步中按 a），再停止同步，否则从臂会瞬移。"
         elif not self._can_move:
             hint = "同步或录制中：可以保存当前位置；移动前请先长按 A 停止同步、停止录制。"
         self.query_one("#hint", Static).update(self.app.tr(hint) if hint else "")
         self.query_one("#save", Button).disabled = not self._connected
-        self.query_one("#move", Button).disabled = not (self._connected and self._can_move)
+        self.query_one("#move", Button).disabled = not (self._connected and self._can_move and self._locked)
 
     def _reload(self) -> None:
         self._presets = load_presets()

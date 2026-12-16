@@ -11,9 +11,11 @@ Flow (keyboard `a` in the TUI):
 
 A lock lives for one session: every new connection starts unlocked and must be aligned again.
 
-Presets (key `p`): a saved J1-J6 grasp pose. "Move to preset" (servo off, not recording) drives
+Presets (key `p`): a saved J1-J6 grasp pose. "Move to preset" (axis locked, servo off, not recording) drives
 the follower there slowly by joint interpolation and locks J1-J5 at it, so a session can start
 from a known aligned pose without aligning by hand. "Save" stores the follower's current J1-J6.
+The axis must be locked before the move: unlocked, the next servo start would let J1-J5 follow
+the leader again and the follower would jump away from the preset.
 """
 import os
 import threading
@@ -76,6 +78,8 @@ class ScrewCollectorSession(CollectorSession):
             return "请先连接（c）"
         if st.recording:
             return "请先停止录制，再移动到预存位置"
+        if self.axis_lock is None:
+            return "请先锁定轴线（同步中按 a），再移动到预存位置，否则从臂会瞬移"
         if st.servo:
             return "请先长按 A 停止同步，再移动到预存位置"
         with self._request_mutex:
@@ -91,6 +95,9 @@ class ScrewCollectorSession(CollectorSession):
         preset: Preset = arg
         if self._servoing() or self.state.recording:
             self.log("warn", "同步或录制中，已取消移动到预存位置")
+            return
+        if self.axis_lock is None:
+            self.log("warn", "轴线未锁定，已取消移动到预存位置：先同步并按 a 锁定")
             return
         q = np.asarray(self.env.get_obs()["joint_positions"], dtype=float)
         target = np.r_[np.asarray(preset.joints, dtype=float), q[GRIPPER]]

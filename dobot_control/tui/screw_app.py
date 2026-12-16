@@ -50,6 +50,12 @@ i18n.EN.update({
     "正在保存当前位置...": "Saving the current pose...",
     "正在移动到预存位置...": "Moving to the preset...",
     "请先停止录制，再移动到预存位置": "Stop recording before moving to a preset",
+    "请先锁定轴线（同步中按 a），再移动到预存位置，否则从臂会瞬移":
+        "Lock the axis first (press a while servoing) before moving to a preset, or the follower will jump",
+    "轴线未锁定，已取消移动到预存位置：先同步并按 a 锁定":
+        "Axis not locked, move to preset cancelled: servo and press a to lock first",
+    "轴线未锁定：移动前必须先锁定（同步中按 a），再停止同步，否则从臂会瞬移。":
+        "Axis not locked: lock it first (press a while servoing), then stop servoing, or the follower will jump.",
     "请先长按 A 停止同步，再移动到预存位置": "Long-press A to stop servoing before moving to a preset",
     "同步或录制中，已取消移动到预存位置": "Servoing or recording: move to preset cancelled",
     "已回初始位，轴线锁定已解除，需要重新对准": "Back at the start pose: axis lock cleared, align again",
@@ -96,7 +102,8 @@ class ScrewCollectorApp(CollectorApp):
         def no_session(*_):
             return "请先连接（c）"
 
-        self.push_screen(PresetScreen(connected, can_move,
+        locked = bool(s and s.axis_lock is not None)
+        self.push_screen(PresetScreen(connected, can_move, locked,
                                       s.request_preset_save if s else no_session,
                                       s.request_preset_move if s else no_session))
 
