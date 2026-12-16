@@ -7,6 +7,11 @@ e.g. "GelSight Mini R0B 2BNK-CE1Q". A device in [GELSIGHT] can be given as
   * a plain OpenCV index (2).
 Frames are processed like gsrobotics' resize_crop_mini(): a border is cropped on every side
 (the sensor edge is dark / distorted) and the rest is resized to the output size.
+
+The Mini only offers MJPG 3280x2464 @ 25 fps. Decoding every frame at full size costs
+~18 ms of CPU just to be shrunk to 320x240, so frames are fetched as raw JPEG and decoded
+at 1/`decode_scale` (libjpeg DCT scaling: 1/4 -> 820x616, ~2x cheaper decode and a far
+smaller image to crop/resize). This does not change USB traffic, only CPU.
 """
 import glob
 import os
@@ -19,6 +24,9 @@ import cv2
 import numpy as np
 
 GELSIGHT_NAME = "GelSight Mini"
+
+_REDUCED_FLAGS = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2,
+                  4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}
 
 
 @dataclass
@@ -92,8 +100,11 @@ class GelSightCamera:
         return f"GelSightCamera(device={self._device!r})"
 
     def __init__(self, device: str, size: Tuple[int, int] = (320, 240), border: float = 1 / 7,
-                 warmup_frames: int = 10):
+                 warmup_frames: int = 10, decode_scale: int = 4):
+        if decode_scale not in _REDUCED_FLAGS:
+            raise ValueError(f"decode_scale must be one of {sorted(_REDUCED_FLAGS)}")
         self._device = device
+        self._decode_flag = _REDUCED_FLAGS[decode_scale]
         self._size = tuple(size)
         self._border = border
         self._lock = threading.Lock()
@@ -103,6 +114,8 @@ class GelSightCamera:
         if not self._cap.isOpened():
             raise RuntimeError(f"无法打开 GelSight {device}（{src}）")
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # always hand out the newest frame
+        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self._cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)  # hand out the raw JPEG; we decode it scaled
         for _ in range(warmup_frames):              # the first frames after open are dark
             self._grab()
 
@@ -112,9 +125,19 @@ class GelSightCamera:
             raise RuntimeError(f"GelSight {self._device} 读取失败（设备断开？）")
         return frame
 
+    def _decode(self, frame: np.ndarray) -> np.ndarray:
+        """Raw JPEG buffer -> scaled BGR. A backend that ignored CONVERT_RGB=0 already gives BGR."""
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            return frame
+        bgr = cv2.imdecode(frame.reshape(-1), self._decode_flag)
+        if bgr is None:
+            raise RuntimeError(f"GelSight {self._device} JPEG 解码失败")
+        return bgr
+
     def read(self, img_size: Optional[Tuple[int, int]] = None) -> Tuple[np.ndarray, None]:
         with self._lock:
-            bgr = self._grab()
+            frame = self._grab()
+        bgr = self._decode(frame)                   # outside the lock
         img = crop_resize(bgr, self._border, img_size or self._size)
         return img[:, :, ::-1], None
 
