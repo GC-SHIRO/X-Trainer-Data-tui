@@ -288,6 +288,7 @@ class CollectorSession:
         self._total_time = 0.04
         self._episode_stamp = 0
         self._idx = 0
+        self._home_request = False      # set by request_home(), handled in the loop thread
 
     # ------------------------------------------------------------- events / state
     def add_listener(self, fn: Callable[[Event], None]) -> None:
@@ -481,6 +482,32 @@ class CollectorSession:
     def stop_recording(self) -> bool:
         return bool(self.buttons and self.buttons.request_recording(False))
 
+    # ------------------------------------------------------------- back to the start pose
+    def _servoing(self) -> bool:
+        return bool(self.buttons is not None and self.buttons.snapshot()[:, 1].any())
+
+    def request_home(self) -> str:
+        """UI thread: ask the control loop to drive the follower back to the start pose
+        (the pose it goes to on connect). Refused while servoing or recording.
+        Returns a message for the user."""
+        if self.state.phase != "running":
+            return "请先连接（c）"
+        if self.state.recording:
+            return "请先停止录制，再回初始位"
+        if self._servoing():
+            return "请先长按 A 停止同步，再回初始位"
+        self._home_request = True
+        return "从臂正在回到初始位..."
+
+    def _go_home(self) -> None:
+        """Loop thread."""
+        if self._servoing() or self.state.recording:
+            self.log("warn", "同步或录制中，已取消回初始位")
+            return
+        self.log("info", "从臂正在回到初始位...")
+        robot_pose_init(self.env)
+        self.log("info", "从臂已到初始位")
+
     def _new_episode(self) -> None:
         # called by ButtonMonitor (under its lock) when recording starts
         stamp = int(datetime.datetime.now().strftime("%Y%m%d%H%M%S"))
@@ -506,6 +533,9 @@ class CollectorSession:
                 raise CollectorError(c.error or f"{c.name} 相机线程退出，请检查相机")
         if self.buttons.falling:
             raise CollectorError("主臂跌落传感器触发")
+        if self._home_request:
+            self._home_request = False
+            self._go_home()
 
         agent, env = self.agent, self.env
         what_to_do = self.buttons.snapshot()
